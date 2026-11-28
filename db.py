@@ -134,6 +134,20 @@ def delete_student(engine, student_id: int):
         conn.execute(delete(students).where(students.c.id == student_id))
 
 
+def clear_scores(engine) -> int:
+    """Delete every saved score but keep the students and their codes."""
+    with engine.begin() as conn:
+        return conn.execute(delete(attempts)).rowcount
+
+
+def clear_everything(engine) -> tuple[int, int]:
+    """Delete all scores AND all students. Returns (students_removed, score_rows_removed)."""
+    with engine.begin() as conn:
+        n_attempts = conn.execute(delete(attempts)).rowcount
+        n_students = conn.execute(delete(students)).rowcount
+    return n_students, n_attempts
+
+
 # ----------------------------- Attempts ------------------------------------
 def save_attempt(engine, student_id: int, week_label: str, per_subject: dict):
     """per_subject = {"Physics": (correct, total), ...}. One row per subject, one shared attempt id."""

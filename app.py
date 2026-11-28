@@ -33,6 +33,7 @@ load_dotenv()
 # ----------------------------- Settings ------------------------------------
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")  # check console.groq.com for current models
 TIME_PER_QUESTION = int(os.getenv("TIME_PER_QUESTION", "60"))
+TIMER_REFRESH_SECONDS = float(os.getenv("TIMER_REFRESH_SECONDS", "1"))  # use 2 on slow networks
 MAX_SUBJECTS = 4
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "15"))              # questions per Groq call
 MAX_POOL = int(os.getenv("MAX_POOL", "60"))                  # max questions kept per subject/week
@@ -419,30 +420,36 @@ def setup_screen(store: Store, weeks: list[dict]):
         st.rerun()
 
 
-@st.fragment(run_every=1)
-def timer_fragment():
+@st.fragment(run_every=TIMER_REFRESH_SECONDS)
+def quiz_fragment():
+    """The whole question (timer, text, options, button) lives in ONE fragment, so every
+    refresh redraws it all together and options can never appear without the question."""
     ss = st.session_state
+    if ss.stage != "quiz" or ss.idx >= len(ss.questions):
+        st.rerun()  # leave the quiz screen (full page rerun)
     remaining = TIME_PER_QUESTION - (time.time() - ss.q_start)
     if remaining <= 0:
-        submit_current()  # records whatever option is selected (or None)
+        submit_current()  # records the selected option, or "not answered"
         st.rerun()
-    st.progress(max(remaining, 0) / TIME_PER_QUESTION)
-    colour = "🟢" if remaining > 20 else "🟠" if remaining > 10 else "🔴"
-    st.markdown(f"{colour} **{int(remaining)}s left**")
-
-
-def quiz_screen():
-    ss = st.session_state
     q = ss.questions[ss.idx]
     total = len(ss.questions)
+    last = ss.idx == total - 1
     topic = f"  •  {q['topic']}" if q.get("topic") else ""
     st.caption(f"{q['subject']}{topic}  •  Question {ss.idx + 1} of {total}")
-    timer_fragment()
+    st.progress(min(max(remaining / TIME_PER_QUESTION, 0.0), 1.0))
+    colour = "🟢" if remaining > 20 else "🟠" if remaining > 10 else "🔴"
+    st.markdown(f"{colour} **{int(remaining)}s left**")
     st.markdown(f"### {esc(q['question'])}")
     labels = [f"{LETTERS[i]}.  {esc(o)}" for i, o in enumerate(q["options"])]
     picked = st.radio("Choose an answer", labels, index=None, key=f"label_{ss.idx}")
     ss[f"choice_{ss.idx}"] = labels.index(picked) if picked is not None else None
-    st.button("Submit" if ss.idx == total - 1 else "Next ➜", type="primary", on_click=submit_current)
+    if st.button("Submit" if last else "Next ➜", type="primary", key=f"next_{ss.idx}"):
+        submit_current()
+        st.rerun()
+
+
+def quiz_screen():
+    quiz_fragment()
 
 
 def result_screen():
@@ -619,10 +626,41 @@ def student_home(store: Store, weeks: list[dict], week_order: dict):
 
 
 # ----------------------------- Teacher screen ------------------------------
+CLEAR_CHOICES = ["Scores only (students keep their codes)", "Everything (all students and all scores)"]
+
+
+def clear_data():
+    """Button callback. Re-checks the teacher password and the word RESET on the server."""
+    ss = st.session_state
+    typed_pw = str(ss.get("clear_pw", ""))
+    ok = (
+        ss.teacher and FACILITATOR_PASSWORD
+        and hmac.compare_digest(typed_pw.encode(), FACILITATOR_PASSWORD.encode())
+        and str(ss.get("clear_word", "")).strip() == "RESET"
+    )
+    if not ok:
+        ss.clear_result = "Error: the password or the confirmation word did not match. Nothing was cleared."
+        return
+    try:
+        if ss.get("clear_scope") == CLEAR_CHOICES[1]:
+            n_students, n_rows = db.clear_everything(get_engine())
+            ss.clear_result = f"Done. Removed {n_students} students and {n_rows} score records."
+        else:
+            n_rows = db.clear_scores(get_engine())
+            ss.clear_result = f"Done. Removed {n_rows} score records. Students and codes were kept."
+    except Exception as exc:
+        ss.clear_result = f"Error: could not clear the data ({exc})."
+    ss.clear_pw = ""
+    ss.clear_word = ""
+
+
 def teacher_screen(weeks: list[dict], week_order: dict):
     engine = get_engine()
     st.title("👩‍🏫 Teacher dashboard")
     st.button("Log out", on_click=sign_out)
+    result = st.session_state.pop("clear_result", None)
+    if result:
+        (st.error if result.startswith("Error") else st.success)(result)
     if db.using_sqlite():
         st.warning("This server is using a local SQLite file. On Render's free plan that file is erased on "
                    "every restart or redeploy. Set DATABASE_URL to a hosted Postgres database to keep scores.")
@@ -702,6 +740,20 @@ def teacher_screen(weeks: list[dict], week_order: dict):
             db.delete_student(engine, sid)
             st.session_state.confirm_delete = False
             st.rerun()
+
+        st.divider()
+        st.subheader("⚠️ Clear data and start afresh")
+        st.caption("Use this after testing. It cannot be undone, so download the CSV backups from the other "
+                   "tabs first if you want to keep anything.")
+        st.radio("What to clear", CLEAR_CHOICES, key="clear_scope")
+        pw = st.text_input("Re-enter your teacher password", type="password", key="clear_pw")
+        word = st.text_input("Type RESET to confirm", key="clear_word")
+        ready = (
+            bool(FACILITATOR_PASSWORD)
+            and hmac.compare_digest(pw.encode(), FACILITATOR_PASSWORD.encode())
+            and word.strip() == "RESET"
+        )
+        st.button("Clear now", disabled=not ready, on_click=clear_data, key="clear_btn")
 
 
 # ----------------------------- Main ----------------------------------------
