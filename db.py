@@ -59,8 +59,11 @@ def using_sqlite() -> bool:
 
 def make_engine():
     url = os.getenv("DATABASE_URL", "").strip() or "sqlite:///jamb_quiz.db"
-    if url.startswith("postgres://"):  # some hosts still give the old prefix
-        url = url.replace("postgres://", "postgresql://", 1)
+    # Always use the psycopg 3 driver for Postgres, whatever prefix the host gives us.
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            url = "postgresql+psycopg://" + url[len(prefix):]
+            break
     kwargs: dict = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
