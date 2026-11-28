@@ -1,0 +1,326 @@
+{
+  "weeks": [
+    {
+      "label": "Week 1",
+      "start": "2026-11-30",
+      "subjects": {
+        "Use of English": [
+          "Synonyms and antonyms",
+          "Concord (subject-verb agreement)"
+        ],
+        "Mathematics": [
+          "Number bases",
+          "Fractions, decimals and approximation"
+        ],
+        "Physics": [
+          "Measurements and units",
+          "Scalars and vectors"
+        ],
+        "Chemistry": [
+          "Separation techniques and purification",
+          "Atoms and atomic structure"
+        ],
+        "Biology": [
+          "Living and non-living things",
+          "Cell structure and function"
+        ]
+      }
+    },
+    {
+      "label": "Week 2",
+      "start": "2026-12-07",
+      "subjects": {
+        "Use of English": [
+          "Tenses and sequence of tenses",
+          "Pronouns"
+        ],
+        "Mathematics": [
+          "Indices",
+          "Logarithms"
+        ],
+        "Physics": [
+          "Motion in a straight line",
+          "Projectile and circular motion"
+        ],
+        "Chemistry": [
+          "The periodic table and periodicity",
+          "Chemical bonding"
+        ],
+        "Biology": [
+          "Classification of living organisms",
+          "Monera, Protista and Fungi"
+        ]
+      }
+    },
+    {
+      "label": "Week 3",
+      "start": "2026-12-14",
+      "subjects": {
+        "Use of English": [
+          "Prepositions",
+          "Conjunctions and linking words"
+        ],
+        "Mathematics": [
+          "Surds",
+          "Sets and Venn diagrams"
+        ],
+        "Physics": [
+          "Newton's laws of motion",
+          "Equilibrium of forces and moments"
+        ],
+        "Chemistry": [
+          "Laws of chemical combination",
+          "The mole concept and stoichiometry"
+        ],
+        "Biology": [
+          "Plants (algae, mosses, ferns, seed plants)",
+          "Animals (invertebrates and vertebrates)"
+        ]
+      }
+    },
+    {
+      "label": "Week 4",
+      "start": "2026-12-21",
+      "subjects": {
+        "Use of English": [
+          "Adjectives and adverbs",
+          "Determiners and articles"
+        ],
+        "Mathematics": [
+          "Ratio, proportion and rates",
+          "Percentages and financial arithmetic"
+        ],
+        "Physics": [
+          "Work, energy and power",
+          "Simple machines"
+        ],
+        "Chemistry": [
+          "Kinetic theory and gas laws",
+          "Solutions and solubility"
+        ],
+        "Biology": [
+          "Nutrition in plants and animals",
+          "The digestive system"
+        ]
+      }
+    },
+    {
+      "label": "Week 5",
+      "start": "2026-12-28",
+      "subjects": {
+        "Use of English": [
+          "Idioms and idiomatic expressions",
+          "Figures of speech"
+        ],
+        "Mathematics": [
+          "Variation",
+          "Sequences and series (AP and GP)"
+        ],
+        "Physics": [
+          "Gravitational field",
+          "Elasticity (Hooke's law)",
+          "Pressure and fluids"
+        ],
+        "Chemistry": [
+          "Acids, bases and salts",
+          "Titration and pH"
+        ],
+        "Biology": [
+          "Transport in plants and animals",
+          "Respiration and gaseous exchange"
+        ]
+      }
+    },
+    {
+      "label": "Week 6",
+      "start": "2027-01-04",
+      "subjects": {
+        "Use of English": [
+          "Sentence types and structure",
+          "Phrases and clauses"
+        ],
+        "Mathematics": [
+          "Polynomials and factorisation",
+          "Algebraic fractions and change of subject"
+        ],
+        "Physics": [
+          "Temperature and thermal expansion",
+          "Heat capacity and specific heat"
+        ],
+        "Chemistry": [
+          "Energy changes in reactions",
+          "Rates of reaction",
+          "Chemical equilibrium"
+        ],
+        "Biology": [
+          "Excretion",
+          "Support and movement (skeleton and muscles)"
+        ]
+      }
+    },
+    {
+      "label": "Week 7",
+      "start": "2027-01-11",
+      "subjects": {
+        "Use of English": [
+          "Punctuation and capitalisation",
+          "Direct and indirect speech"
+        ],
+        "Mathematics": [
+          "Linear equations and inequalities",
+          "Simultaneous equations"
+        ],
+        "Physics": [
+          "Change of state and latent heat",
+          "Gas laws",
+          "Heat transfer"
+        ],
+        "Chemistry": [
+          "Oxidation and reduction",
+          "Electrolysis and electrochemical cells"
+        ],
+        "Biology": [
+          "Nervous system and sense organs",
+          "Hormones and homeostasis"
+        ]
+      }
+    },
+    {
+      "label": "Week 8",
+      "start": "2027-01-18",
+      "subjects": {
+        "Use of English": [
+          "Active and passive voice",
+          "Sentence interpretation"
+        ],
+        "Mathematics": [
+          "Quadratic equations",
+          "Functions and graphs"
+        ],
+        "Physics": [
+          "Wave motion and properties",
+          "Sound waves"
+        ],
+        "Chemistry": [
+          "Hydrogen, oxygen and water",
+          "Nitrogen and its compounds",
+          "Sulphur and its compounds"
+        ],
+        "Biology": [
+          "Reproduction in plants and animals",
+          "Growth and development"
+        ]
+      }
+    },
+    {
+      "label": "Week 9",
+      "start": "2027-01-25",
+      "subjects": {
+        "Use of English": [
+          "Oral English: vowel and consonant sounds",
+          "Rhymes and homophones"
+        ],
+        "Mathematics": [
+          "Plane geometry and circle theorems",
+          "Mensuration (areas, volumes, arcs and sectors)"
+        ],
+        "Physics": [
+          "Reflection and refraction of light",
+          "Lenses, mirrors and optical instruments"
+        ],
+        "Chemistry": [
+          "Halogens (chlorine)",
+          "Carbon and its oxides",
+          "Metals and their compounds"
+        ],
+        "Biology": [
+          "Ecosystem and ecological factors",
+          "Food chains, food webs and energy flow"
+        ]
+      }
+    },
+    {
+      "label": "Week 10",
+      "start": "2027-02-01",
+      "subjects": {
+        "Use of English": [
+          "Oral English: word stress",
+          "Emphatic stress"
+        ],
+        "Mathematics": [
+          "Trigonometry and bearings",
+          "Coordinate geometry (straight lines)"
+        ],
+        "Physics": [
+          "Electrostatics and electric fields",
+          "Current electricity and circuits"
+        ],
+        "Chemistry": [
+          "Extraction of metals and alloys",
+          "Environmental pollution"
+        ],
+        "Biology": [
+          "Habitats and adaptations",
+          "Pollution and conservation",
+          "Soil"
+        ]
+      }
+    },
+    {
+      "label": "Week 11",
+      "start": "2027-02-08",
+      "subjects": {
+        "Use of English": [
+          "Words often confused",
+          "Word formation (prefixes and suffixes)"
+        ],
+        "Mathematics": [
+          "Matrices and determinants",
+          "Differentiation"
+        ],
+        "Physics": [
+          "Electrical energy and power",
+          "Magnetism and electromagnetic induction"
+        ],
+        "Chemistry": [
+          "Hydrocarbons (alkanes, alkenes, alkynes)",
+          "Organic nomenclature and isomerism"
+        ],
+        "Biology": [
+          "Cell division (mitosis and meiosis)",
+          "Heredity and Mendel's laws",
+          "Variation and its causes"
+        ]
+      }
+    },
+    {
+      "label": "Week 12",
+      "start": "2027-02-15",
+      "subjects": {
+        "Use of English": [
+          "Ordinary words in context (lexis)",
+          "Collocations and question tags"
+        ],
+        "Mathematics": [
+          "Integration",
+          "Statistics",
+          "Probability"
+        ],
+        "Physics": [
+          "Atomic structure and radioactivity",
+          "Nuclear reactions",
+          "Introductory electronics"
+        ],
+        "Chemistry": [
+          "Alkanols, alkanoic acids and esters",
+          "Polymers, fats, oils and soaps"
+        ],
+        "Biology": [
+          "Evolution",
+          "Symbiosis and parasitism",
+          "Common human diseases and pests"
+        ]
+      }
+    }
+  ]
+}
