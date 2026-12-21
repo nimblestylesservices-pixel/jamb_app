@@ -274,7 +274,7 @@ def extend_pool(store: Store, key: str, week: dict, subject: str, topics: list[s
     del pool[MAX_POOL:]
 
 
-def get_questions(store: Store, week: dict, subject: str, topics: list[str], n: int) -> list[dict]:
+def get_questions(store: Store, week: dict, subject: str, topics: list[str], n: int, on_progress=None) -> list[dict]:
     """Draw n questions for one subject, least-used first, from the shared pool."""
     key = pool_key(week, subject, topics)
     with store.pool_lock(key):  # concurrent students wait here instead of all calling Groq
@@ -282,6 +282,8 @@ def get_questions(store: Store, week: dict, subject: str, topics: list[str], n: 
         served = store.served.setdefault(key, {})
         # Reuse an adequate pool immediately: optional top-ups used to block
         # students for another network call even when questions were available.
+        if on_progress:
+            on_progress(min(len(pool), n))
         need_more = len(pool) < n
         if need_more:
             # Keep generating until the pool holds at least n questions (never serve fewer).
@@ -290,6 +292,8 @@ def get_questions(store: Store, week: dict, subject: str, topics: list[str], n: 
                     break
                 try:
                     extend_pool(store, key, week, subject, topics)
+                    if on_progress:
+                        on_progress(min(len(pool), n))
                 except BudgetExceeded:
                     break
                 except Exception:
@@ -322,9 +326,14 @@ def prewarm(store: Store, week: dict):
                     pass
 
 
-def build_quiz(store: Store, week: dict, subjects: list[str], n: int) -> list[dict]:
+def build_quiz(store: Store, week: dict, subjects: list[str], n: int, on_progress=None) -> list[dict]:
     all_questions = []
     for subject in subjects:
-        all_questions.extend(get_questions(store, week, subject, week["subjects"].get(subject, []), n))
+        if on_progress:
+            on_progress(subject, 0)
+        def report(count, current=subject):
+            if on_progress:
+                on_progress(current, count)
+        all_questions.extend(get_questions(store, week, subject, week["subjects"].get(subject, []), n, report))
     return all_questions
 

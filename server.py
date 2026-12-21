@@ -11,7 +11,8 @@ from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import Column, String, Text, Table, delete, select, update
+from sqlalchemy import Column, Integer, String, Text, Table, delete, insert, select, update
+from sqlalchemy.exc import IntegrityError
 
 import db
 import quiz_engine as quiz
@@ -24,7 +25,16 @@ quiz_sessions = Table("quiz_sessions", db.metadata,
     Column("week_label", String(60), nullable=False),
     Column("questions", Text, nullable=False),
     Column("result", Text, nullable=True))
+# One shared admission code; NULL means the teacher has closed entry.
+class_session = Table("class_session", db.metadata,
+    Column("id", Integer, primary_key=True),
+    Column("code", String(12), nullable=True))
 db.metadata.create_all(engine)
+try:
+    with engine.begin() as conn:
+        conn.execute(insert(class_session).values(id=1, code=None))
+except IntegrityError:
+    pass  # Existing database/session survives a server restart.
 store = quiz.Store()
 quiz_executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix="quiz-prep")
 quiz_jobs = {}
@@ -53,6 +63,7 @@ class Start(BaseModel):
     week: str
     subjects: list[str]
     count: int = Field(ge=5, le=10)
+    session_code: str = Field(default='', max_length=32)
 class Submit(BaseModel):
     answers: list[int | None]
 
@@ -66,6 +77,50 @@ def teacher(password: str | None):
     expected = os.getenv('FACILITATOR_PASSWORD', '')
     if not expected or not hmac.compare_digest((password or '').encode(), expected.encode()):
         raise HTTPException(401, 'Invalid teacher password or teacher access is not configured.')
+
+def active_session_code():
+    with engine.connect() as conn:
+        return conn.execute(select(class_session.c.code).where(class_session.c.id == 1)).scalar_one()
+
+
+def require_session(code: str):
+    active = active_session_code()
+    supplied = db.clean_code(code)
+    if not active:
+        raise HTTPException(403, 'The teacher has not opened a session. Please wait for your teacher.')
+    if not hmac.compare_digest(supplied.encode(), active.encode()):
+        raise HTTPException(403, 'Wrong session code. Ask your teacher for the current code.')
+    return active
+
+
+@app.get('/api/teacher/session')
+def session_status(x_teacher_password: str | None = Header(default=None)):
+    teacher(x_teacher_password)
+    code = active_session_code()
+    return {'open': bool(code), 'code': code}
+
+
+@app.post('/api/teacher/session/open')
+def open_session(x_teacher_password: str | None = Header(default=None)):
+    teacher(x_teacher_password)
+    with job_lock:
+        old = active_session_code()
+        code = db.new_code()
+        while code == old:
+            code = db.new_code()
+        with engine.begin() as conn:
+            conn.execute(update(class_session).where(class_session.c.id == 1).values(code=code))
+    return {'open': True, 'code': code}
+
+
+@app.post('/api/teacher/session/close')
+def close_session(x_teacher_password: str | None = Header(default=None)):
+    teacher(x_teacher_password)
+    with job_lock:
+        with engine.begin() as conn:
+            conn.execute(update(class_session).where(class_session.c.id == 1).values(code=None))
+    return {'open': False, 'code': None}
+
 
 @app.get('/api/health')
 def health():
@@ -106,26 +161,43 @@ def start(data: Start, x_student_code: str | None = Header(default=None)):
         raise HTTPException(503, 'GROQ_API_KEY is not set on the server.')
     job_id = str(uuid.uuid4())
     with job_lock:
+        session_code = require_session(data.session_code)
         # Discard old completed jobs; running work is never discarded.
         now = time.time()
         for key in [key for key, job in quiz_jobs.items() if job['status'] != 'preparing' and now - job['updated'] > 3600]:
             del quiz_jobs[key]
         if sum(job['status'] == 'preparing' for job in quiz_jobs.values()) >= 30:
             raise HTTPException(503, 'Too many quizzes are being prepared. Please try again shortly.')
-        quiz_jobs[job_id] = {'student_id': s['id'], 'status': 'preparing', 'updated': now}
+        quiz_jobs[job_id] = {'student_id': s['id'], 'session_code': session_code, 'status': 'preparing', 'updated': now,
+                             'progress': {'total': len(data.subjects) * data.count, 'prepared': 0, 'current_subject': None,
+                                          'subjects': [{'subject': subject, 'prepared': 0, 'total': data.count} for subject in data.subjects]}}
     quiz_executor.submit(prepare_quiz, job_id, s['id'], week, data.subjects, data.count)
     return {'job_id': job_id}
 
 
 def prepare_quiz(job_id, student_id, week, subjects, count):
     try:
-        questions = quiz.build_quiz(store, week, subjects, count)
+        def report(subject, prepared):
+            with job_lock:
+                job = quiz_jobs[job_id]
+                if job['status'] != 'preparing':
+                    return
+                progress = job['progress']
+                progress['current_subject'] = subject
+                item = next(item for item in progress['subjects'] if item['subject'] == subject)
+                item['prepared'] = prepared
+                progress['prepared'] = sum(item['prepared'] for item in progress['subjects'])
+                job['updated'] = time.time()
+        questions = quiz.build_quiz(store, week, subjects, count, on_progress=report)
         uid = str(uuid.uuid4())
         result = {'id': uid, 'week': week['label'], 'seconds': quiz.TIME_PER_QUESTION,
                   'questions': [{k: v for k, v in q.items() if k not in ('answer', 'explanation')} for q in questions]}
         # Coordinate destructive teacher actions with completing background work.
         with job_lock:
             if quiz_jobs[job_id]['status'] != 'preparing':
+                return
+            if active_session_code() != quiz_jobs[job_id]['session_code']:
+                quiz_jobs[job_id].update(status='failed', message='The session has closed. Please ask your teacher for a new code.', updated=time.time())
                 return
             with engine.begin() as conn:
                 conn.execute(quiz_sessions.insert().values(id=uid, student_id=student_id, week_label=week['label'], questions=json.dumps(questions)))
@@ -142,7 +214,9 @@ def quiz_job(job_id: str, x_student_code: str | None = Header(default=None)):
         job = quiz_jobs.get(job_id)
         if not job or job['student_id'] != s['id']:
             raise HTTPException(404, 'Preparation expired or the server restarted. Please start again.')
-        return {key: value for key, value in job.items() if key not in ('student_id', 'updated')}
+        require_session(job['session_code'])
+        # Copy nested progress while locked; the worker may update it concurrently.
+        return json.loads(json.dumps({key: value for key, value in job.items() if key not in ('student_id', 'updated', 'session_code')}))
 
 @app.post('/api/quiz/{quiz_id}/submit')
 def submit(quiz_id: str, data: Submit, x_student_code: str | None = Header(default=None)):
@@ -187,7 +261,8 @@ def teacher_dashboard(x_teacher_password: str | None = Header(default=None)):
     order = {w['label']: i + 1 for i, w in enumerate(quiz.load_weeks())}
     weekly = db.weekly_table(attempts, order, quiz.WEEK_SCORE_MODE)
     summary = db.class_summary(students, attempts, weekly) if not students.empty else students
-    return {'students': json.loads(summary.to_json(orient='records', date_format='iso')), 'weekly': json.loads(weekly.to_json(orient='records', date_format='iso'))}
+    session_code = active_session_code()
+    return {'students': json.loads(summary.to_json(orient='records', date_format='iso')), 'weekly': json.loads(weekly.to_json(orient='records', date_format='iso')), 'session': {'open': bool(session_code), 'code': session_code}}
 
 
 class ClearData(BaseModel):

@@ -1,6 +1,7 @@
 import os
 import tempfile
 import time
+import threading
 
 # Set before importing server, which creates its engine at import time.
 tmp = tempfile.TemporaryDirectory()
@@ -26,8 +27,17 @@ def test_quiz_flow_and_idempotent_submission(monkeypatch):
     week = config['weeks'][0]
     subject = next(k for k, v in week['subjects'].items() if v is not None)
     question = {'subject': subject, 'topic': '', 'question': 'A question?', 'options': ['A', 'B', 'C', 'D'], 'answer': 1, 'explanation': 'Because B.'}
-    monkeypatch.setattr(server.quiz, 'build_quiz', lambda *args: [question] * 5)
-    r = client.post('/api/quiz', json={'week': week['label'], 'subjects': [subject], 'count': 5}, headers=headers)
+    def build(*args, on_progress=None):
+        on_progress(subject, 5)
+        return [question] * 5
+    monkeypatch.setattr(server.quiz, 'build_quiz', build)
+    payload = {'week': week['label'], 'subjects': [subject], 'count': 5}
+    assert client.post('/api/quiz', json=payload, headers=headers).status_code == 403
+    assert client.post('/api/teacher/session/open').status_code == 401
+    teacher_headers = {'X-Teacher-Password': 'teacher-test'}
+    session_code = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
+    assert client.post('/api/quiz', json={**payload, 'session_code': 'WRONG'}, headers=headers).status_code == 403
+    r = client.post('/api/quiz', json={**payload, 'session_code': session_code}, headers=headers)
     assert r.status_code == 200
     job_id = r.json()['job_id']
     assert client.get('/api/quiz/jobs/' + job_id).status_code == 401
@@ -37,7 +47,13 @@ def test_quiz_flow_and_idempotent_submission(monkeypatch):
             break
         time.sleep(.01)
     assert status['status'] == 'ready'
+    assert status['progress']['prepared'] == status['progress']['total'] == 5
+    assert status['progress']['subjects'][0]['subject'] == subject
+    assert 'session_code' not in status
     data = status['quiz']
+    assert client.post('/api/teacher/session/close', headers=teacher_headers).status_code == 200
+    assert client.get('/api/quiz/jobs/' + job_id, headers=headers).status_code == 403
+    # A quiz already delivered can still finish after the session is closed.
     assert 'answer' not in data['questions'][0] and 'explanation' not in data['questions'][0]
     url = '/api/quiz/' + data['id'] + '/submit'
     assert client.post(url, json={'answers': [0]}, headers=headers).status_code == 400
@@ -82,3 +98,50 @@ def test_teacher_management():
     assert len(client.get('/api/teacher', headers=headers).json()['students']) == 1
     assert client.get('/api/teacher/export', headers=headers).json()['attempts'] == []
     assert client.post('/api/teacher/clear', headers=headers, json={'scope': 'everything', 'confirmation': 'RESET'}).json()['students_removed'] == 1
+
+
+def test_session_rotation_and_live_progress(monkeypatch):
+    code = client.post('/api/register', json={'name': 'Progress Student', 'access_code': 'class-test'}).json()['code']
+    student_headers = {'X-Student-Code': code}
+    teacher_headers = {'X-Teacher-Password': 'teacher-test'}
+    week = client.get('/api/config').json()['weeks'][0]
+    subjects = [k for k, v in week['subjects'].items() if v is not None][:2]
+    current = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
+    entered, release = threading.Event(), threading.Event()
+    def build(store, week, subjects, count, on_progress=None):
+        on_progress(subjects[0], count)
+        on_progress(subjects[1], 2)
+        entered.set()
+        assert release.wait(5)
+        on_progress(subjects[1], count)
+        return [{'subject': s, 'topic': '', 'question': 'Q?', 'options': ['A', 'B', 'C', 'D'], 'answer': 0, 'explanation': 'A'} for s in subjects for _ in range(count)]
+    monkeypatch.setattr(server.quiz, 'build_quiz', build)
+    job = client.post('/api/quiz', json={'week': week['label'], 'subjects': subjects, 'count': 5, 'session_code': current}, headers=student_headers).json()['job_id']
+    try:
+        assert entered.wait(3)
+        progress = client.get('/api/quiz/jobs/' + job, headers=student_headers).json()['progress']
+        assert progress['prepared'] == 7 and progress['total'] == 10
+        assert [s['prepared'] for s in progress['subjects']] == [5, 2]
+        assert progress['current_subject'] == subjects[1]
+        next_code = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
+        assert next_code != current
+        assert client.get('/api/quiz/jobs/' + job, headers=student_headers).status_code == 403
+        assert client.post('/api/quiz', json={'week': week['label'], 'subjects': subjects, 'count': 5, 'session_code': current}, headers=student_headers).status_code == 403
+    finally:
+        release.set()
+    assert client.post('/api/teacher/session/close', headers=teacher_headers).status_code == 200
+
+
+def test_engine_reports_cached_and_batch_progress(monkeypatch):
+    store = server.quiz.Store()
+    week = {'label': 'W', 'subjects': {'Maths': []}}
+    def extend(store, key, week, subject, topics):
+        store.pools[key].extend({'subject': subject, 'question': str(i)} for i in range(5))
+    monkeypatch.setattr(server.quiz, 'extend_pool', extend)
+    updates = []
+    questions = server.quiz.build_quiz(store, week, ['Maths'], 5, on_progress=lambda subject, n: updates.append((subject, n)))
+    assert len(questions) == 5
+    assert updates[0] == ('Maths', 0) and updates[-1] == ('Maths', 5)
+    updates.clear()
+    server.quiz.build_quiz(store, week, ['Maths'], 5, on_progress=lambda subject, n: updates.append((subject, n)))
+    assert updates[-1] == ('Maths', 5)
