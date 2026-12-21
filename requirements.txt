@@ -1,6 +1,9 @@
-streamlit>=1.40
+fastapi>=0.115
+uvicorn[standard]>=0.30
 groq>=0.13
 python-dotenv>=1.0
 sqlalchemy>=2.0
 psycopg[binary]>=3.2.10
+pandas>=2.0
 tzdata
+
