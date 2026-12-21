@@ -145,3 +145,27 @@ def test_engine_reports_cached_and_batch_progress(monkeypatch):
     updates.clear()
     server.quiz.build_quiz(store, week, ['Maths'], 5, on_progress=lambda subject, n: updates.append((subject, n)))
     assert updates[-1] == ('Maths', 5)
+
+
+def test_early_submission_counts_remaining_questions_as_unanswered(monkeypatch):
+    code = client.post('/api/register', json={'name': 'Early Student', 'access_code': 'class-test'}).json()['code']
+    headers = {'X-Student-Code': code}
+    teacher_headers = {'X-Teacher-Password': 'teacher-test'}
+    session = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
+    week = client.get('/api/config').json()['weeks'][0]
+    subject = next(k for k, v in week['subjects'].items() if v is not None)
+    question = {'subject': subject, 'topic': '', 'question': 'Q?', 'options': ['A', 'B', 'C', 'D'], 'answer': 1, 'explanation': 'B'}
+    def build(*args, on_progress=None):
+        on_progress(subject, 5)
+        return [question] * 5
+    monkeypatch.setattr(server.quiz, 'build_quiz', build)
+    job = client.post('/api/quiz', json={'week': week['label'], 'subjects': [subject], 'count': 5, 'session_code': session}, headers=headers).json()['job_id']
+    for _ in range(100):
+        result = client.get('/api/quiz/jobs/' + job, headers=headers).json()
+        if result['status'] == 'ready':
+            break
+        time.sleep(.01)
+    result = client.post('/api/quiz/' + result['quiz']['id'] + '/submit', json={'answers': [1, None, None, None, None]}, headers=headers)
+    assert result.status_code == 200
+    assert result.json()['subjects'][subject] == [1, 5]
+    assert [entry['selected'] for entry in result.json()['review']] == [1, None, None, None, None]
