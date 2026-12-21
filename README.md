@@ -38,11 +38,17 @@ Render's free instances may spin down after inactivity and take time to start ag
 
 ## Teacher-controlled sessions
 
-Sessions are closed by default. Sign in as a teacher, choose **Open session & generate code** on the class overview, and give the displayed session code to your students. Each student also needs their own personal sign-in code. After signing in, they enter the session code on the quiz setup page; no new quiz can be prepared without the current code. The optional `ACCESS_CODE` is separate and is used only when registering a student.
+Sessions are closed by default. On the welcome screen select **Teacher** and sign in with `FACILITATOR_PASSWORD`. If you are already signed in as a student, use **Teacher sign in** on the setup screen to switch accounts. The session controls are at the top of the teacher dashboard, above every reports tab. Select **Open session & generate code**, then give the displayed session code to your students. Each student also needs their own personal sign-in code. After signing in, they enter the session code on the quiz setup page; no new quiz can be prepared without the current code. The optional `ACCESS_CODE` is separate and is used only when registering a student.
 
 The session remains open until a teacher explicitly closes it, including if the teacher signs out or the server restarts (provided the database persists). Generate a new code to invalidate the previous one. Closing or replacing the code prevents new starts, including preparations not yet begun. A quiz already delivered to a student can continue offline and submit its score after the session closes; this preserves work during network disruptions. Session codes are shared access controls, not individual student credentials or a substitute for a secure exam system.
 
 While questions are prepared, the progress bar shows the number ready out of the total requested, with per-subject counts and the current subject. For example, four subjects with ten questions each show 40 / 40 when ready. Counts update when cached questions or a generated batch become available, so the bar may pause or jump rather than moving continuously. The student starts the timer with **Begin quiz** after preparation finishes.
+
+## Submitting early or signing out during a quiz
+
+Every question has **Submit quiz early** and **Submit & sign out** buttons. To use either, review the warning and type `SUBMIT`; cancel to keep answering. The final question's Submit button also asks for confirmation. Unanswered questions count in the total and are recorded as unanswered. The countdown continues during confirmation, and ordinary next-question and timeout behaviour is unchanged.
+
+Submitting and signing out requires the server to acknowledge the answers first. If the connection is lost, the finished attempt stays on the device and retries; the student remains signed in until the server saves it. Keep browser data intact until submission completes. They can later sign back in to view their scores.
 
 ## Connections and quiz behaviour
 
@@ -59,4 +65,8 @@ The deadline uses the device clock and continues while a question is open or the
 ```sh
 pip install pytest httpx
 python -m pytest -q
+
+# Frontend interaction tests (requires Node.js)
+npm ci
+npm test
 ```
