@@ -4,7 +4,7 @@ const {JSDOM} = require('jsdom');
 const fs = require('node:fs');
 const html = fs.readFileSync('static/index.html', 'utf8');
 const js = fs.readFileSync('static/app.js', 'utf8');
-const key = 'utme-practice-v1';
+const key = 'utme-practice-v2';
 const config = {weeks:[{label:'Week 1',subjects:{Physics:[]}}],current_week:'Week 1',seconds:60,max_subjects:4,access_code_required:false};
 const json = (data, status=200) => ({ok:status>=200&&status<300,status,json:async()=>data});
 const wait = async fn => {for(let i=0;i<100;i++){if(fn()) return;await new Promise(r=>setTimeout(r,10))}throw Error('Timed out waiting for UI')};
@@ -102,5 +102,83 @@ test('the final Submit button requires confirmation but ordinary Next does not',
     assert.ok(w.document.querySelector('#confirm-submit').disabled);
     w.document.querySelector('#cancel-submit').click();
     assert.equal(JSON.parse(w.localStorage.getItem(key)).quiz.finished,false);
+  }finally{w.close()}
+});
+
+test('switch account requires DISCARD before deleting an unfinished offline quiz',async()=>{
+  const w=create({student:{name:'Student',code:'ABC234'},quiz:quiz()},async url=>{
+    if(url==='/api/config')return json(config);
+    throw Error(url);
+  },false);
+  try{
+    assert.equal(w.document.querySelector('#switch-account').hidden,false);
+    w.document.querySelector('#switch-account').click();
+    assert.ok(w.document.querySelector('#confirm-switch').disabled);
+    w.document.querySelector('#cancel-switch').click();
+    assert.equal(JSON.parse(w.localStorage.getItem(key)).quiz.finished,false);
+    w.document.querySelector('#switch-account').click();
+    const input=w.document.querySelector('#discard-word');input.value='discard';input.dispatchEvent(new w.Event('input',{bubbles:true}));
+    w.document.querySelector('#switch-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+    assert.deepEqual(JSON.parse(w.localStorage.getItem(key)),{});
+    assert.ok(w.document.querySelector('#code'));
+    assert.equal(w.document.querySelector('#switch-account').hidden,true);
+  }finally{w.close()}
+});
+
+test('old tabs adopt a different account and do not overwrite it after a late submission response',async()=>{
+  let resolveSubmit;
+  const w=create({student:{name:'Alice',code:'ALICE2'},quiz:quiz()},async url=>{
+    if(url==='/api/config')return json(config);
+    if(url.endsWith('/submit'))return new Promise(resolve=>{resolveSubmit=resolve});
+    throw Error(url);
+  });
+  try{
+    w.document.querySelector('#submit-signout').click();
+    const input=w.document.querySelector('#submit-word');input.value='SUBMIT';input.dispatchEvent(new w.Event('input',{bubbles:true}));
+    w.document.querySelector('#submit-confirm-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+    await wait(()=>resolveSubmit);
+    const next={student:{name:'Bob',code:'BOB234'},identity:'bob-login'};
+    w.localStorage.setItem(key,JSON.stringify(next));
+    w.dispatchEvent(new w.StorageEvent('storage',{key,newValue:JSON.stringify(next)}));
+    await wait(()=>w.document.body.textContent.includes('Bob'));
+    resolveSubmit(json({week:'Week 1',subjects:{Physics:[0,5]},review:[]}));
+    await new Promise(r=>setTimeout(r,20));
+    const saved=JSON.parse(w.localStorage.getItem(key));
+    assert.equal(saved.student.code,'BOB234');assert.equal(saved.identity,'bob-login');
+    assert.ok(w.document.body.textContent.includes('Bob'));
+  }finally{w.close()}
+});
+
+test('a stale tab cannot restore its account when storage already changed',async()=>{
+  const w=create({student:{name:'Alice',code:'ALICE2'},quiz:quiz()},async url=>url==='/api/config'?json(config):Promise.reject(Error(url)),false);
+  try{
+    const next={student:{name:'Bob',code:'BOB234'},identity:'bob-login'};
+    // Simulate the small window before a storage event is delivered.
+    w.localStorage.setItem(key,JSON.stringify(next));
+    w.document.querySelector('[name=answer][value="1"]').click();
+    assert.equal(JSON.parse(w.localStorage.getItem(key)).student.code,'BOB234');
+    await wait(()=>w.document.body.textContent.includes('Bob'));
+  }finally{w.close()}
+});
+
+
+test('legacy quiz progress migrates once and old tabs cannot restore a signed-out account',async()=>{
+  const dom=new JSDOM(html,{url:'https://example.test/',runScripts:'outside-only'}),w=dom.window;
+  const legacyKey='utme-practice-v1';
+  const legacy={student:{name:'Alice',code:'ALICE2'},quiz:quiz()};
+  w.localStorage.setItem(legacyKey,JSON.stringify(legacy));
+  Object.defineProperty(w.navigator,'onLine',{value:false,writable:true,configurable:true});
+  w.fetch=async url=>url==='/api/config'?json(config):Promise.reject(Error(url));w.confirm=()=>true;w.alert=()=>{};
+  try{
+    w.eval(js);
+    assert.equal(JSON.parse(w.localStorage.getItem(key)).quiz.id,'quiz-1');
+    assert.equal(w.localStorage.getItem(legacyKey),null);
+    w.document.querySelector('#switch-account').click();
+    const input=w.document.querySelector('#discard-word');input.value='DISCARD';input.dispatchEvent(new w.Event('input',{bubbles:true}));
+    w.document.querySelector('#switch-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+    // An old, still-open version writes its old data again under the legacy key.
+    w.localStorage.setItem(legacyKey,JSON.stringify(legacy));
+    assert.deepEqual(JSON.parse(w.localStorage.getItem(key)),{});
+    assert.ok(w.document.querySelector('#code'));
   }finally{w.close()}
 });

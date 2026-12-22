@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, HTTPException, Header
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import Column, Integer, String, Text, Table, delete, insert, select, update
@@ -44,6 +44,11 @@ if quiz.PREWARM_SUBJECTS:
     threading.Thread(target=quiz.prewarm, args=(store, quiz.current_week(quiz.load_weeks())), daemon=True).start()
 
 app = FastAPI(title="JAMB Practice Quiz")
+
+@app.exception_handler(quiz.TopicsConfigurationError)
+async def topics_error(request, exc):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
 app.mount('/static', StaticFiles(directory='static'), name='static')
 
 @app.get('/')
@@ -157,11 +162,15 @@ def start(data: Start, x_student_code: str | None = Header(default=None)):
     week = next((w for w in quiz.load_weeks() if w['label'] == data.week), None)
     if not week or not data.subjects or len(data.subjects) > quiz.MAX_SUBJECTS or len(set(data.subjects)) != len(data.subjects) or any(subject not in week['subjects'] or week['subjects'][subject] is None for subject in data.subjects):
         raise HTTPException(400, 'Please select a valid week and up to four subjects.')
+    missing_topics = [subject for subject in data.subjects if not week['subjects'].get(subject)]
+    if missing_topics:
+        raise HTTPException(400, 'No weekly topics are configured for: ' + ', '.join(missing_topics) + '. Ask your teacher to update topics.json.')
     if not quiz.get_api_key():
         raise HTTPException(503, 'GROQ_API_KEY is not set on the server.')
     job_id = str(uuid.uuid4())
     with job_lock:
         session_code = require_session(data.session_code)
+        quiz.ensure_review_model()
         # Discard old completed jobs; running work is never discarded.
         now = time.time()
         for key in [key for key, job in quiz_jobs.items() if job['status'] != 'preparing' and now - job['updated'] > 3600]:
@@ -169,10 +178,18 @@ def start(data: Start, x_student_code: str | None = Header(default=None)):
         if sum(job['status'] == 'preparing' for job in quiz_jobs.values()) >= 30:
             raise HTTPException(503, 'Too many quizzes are being prepared. Please try again shortly.')
         quiz_jobs[job_id] = {'student_id': s['id'], 'session_code': session_code, 'status': 'preparing', 'updated': now,
+                             'subjects_topics': {subject: list(week['subjects'][subject]) for subject in data.subjects},
+                             'week_label': week['label'],
                              'progress': {'total': len(data.subjects) * data.count, 'prepared': 0, 'current_subject': None,
                                           'subjects': [{'subject': subject, 'prepared': 0, 'total': data.count} for subject in data.subjects]}}
     quiz_executor.submit(prepare_quiz, job_id, s['id'], week, data.subjects, data.count)
     return {'job_id': job_id}
+
+
+def job_topics_current(job):
+    week = next((w for w in quiz.load_weeks() if w['label'] == job['week_label']), None)
+    return bool(week) and all(week['subjects'].get(subject) == topics and bool(topics)
+                              for subject, topics in job['subjects_topics'].items())
 
 
 def prepare_quiz(job_id, student_id, week, subjects, count):
@@ -192,9 +209,11 @@ def prepare_quiz(job_id, student_id, week, subjects, count):
         uid = str(uuid.uuid4())
         result = {'id': uid, 'week': week['label'], 'seconds': quiz.TIME_PER_QUESTION,
                   'questions': [{k: v for k, v in q.items() if k not in ('answer', 'explanation')} for q in questions]}
-        # Coordinate destructive teacher actions with completing background work.
         with job_lock:
             if quiz_jobs[job_id]['status'] != 'preparing':
+                return
+            if not job_topics_current(quiz_jobs[job_id]):
+                quiz_jobs[job_id].update(status='failed', message='The weekly topics changed while preparing. Please start again.', updated=time.time())
                 return
             if active_session_code() != quiz_jobs[job_id]['session_code']:
                 quiz_jobs[job_id].update(status='failed', message='The session has closed. Please ask your teacher for a new code.', updated=time.time())
@@ -204,7 +223,9 @@ def prepare_quiz(job_id, student_id, week, subjects, count):
             quiz_jobs[job_id].update(status='ready', quiz=result, updated=time.time())
     except Exception:
         with job_lock:
-            quiz_jobs[job_id].update(status='failed', message='Questions could not be prepared right now. Please wait and try again.', updated=time.time())
+            job = quiz_jobs.get(job_id)
+            if job and job['status'] == 'preparing':
+                job.update(status='failed', message='Could not prepare enough questions that passed the weekly-topic checks, or the question service is unavailable. No quiz was started. Please try again or ask your teacher.', updated=time.time())
 
 
 @app.get('/api/quiz/jobs/{job_id}')
@@ -215,8 +236,10 @@ def quiz_job(job_id: str, x_student_code: str | None = Header(default=None)):
         if not job or job['student_id'] != s['id']:
             raise HTTPException(404, 'Preparation expired or the server restarted. Please start again.')
         require_session(job['session_code'])
+        if not job_topics_current(job):
+            raise HTTPException(409, 'The weekly topics changed while preparing. Please start again.')
         # Copy nested progress while locked; the worker may update it concurrently.
-        return json.loads(json.dumps({key: value for key, value in job.items() if key not in ('student_id', 'updated', 'session_code')}))
+        return json.loads(json.dumps({key: value for key, value in job.items() if key not in ('student_id', 'updated', 'session_code', 'subjects_topics', 'week_label')}))
 
 @app.post('/api/quiz/{quiz_id}/submit')
 def submit(quiz_id: str, data: Submit, x_student_code: str | None = Header(default=None)):
