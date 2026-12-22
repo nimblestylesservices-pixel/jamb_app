@@ -134,9 +134,9 @@ def test_session_rotation_and_live_progress(monkeypatch):
 
 def test_engine_reports_cached_and_batch_progress(monkeypatch):
     store = server.quiz.Store()
-    week = {'label': 'W', 'subjects': {'Maths': []}}
+    week = {'label': 'W', 'subjects': {'Maths': ['Number bases']}}
     def extend(store, key, week, subject, topics):
-        store.pools[key].extend({'subject': subject, 'question': str(i)} for i in range(5))
+        store.pools[key].extend({'subject': subject, 'question': str(i), 'topic': topics[0], '_topic_guard': 'weekly-review-v2'} for i in range(5))
     monkeypatch.setattr(server.quiz, 'extend_pool', extend)
     updates = []
     questions = server.quiz.build_quiz(store, week, ['Maths'], 5, on_progress=lambda subject, n: updates.append((subject, n)))
@@ -169,3 +169,82 @@ def test_early_submission_counts_remaining_questions_as_unanswered(monkeypatch):
     assert result.status_code == 200
     assert result.json()['subjects'][subject] == [1, 5]
     assert [entry['selected'] for entry in result.json()['review']] == [1, None, None, None, None]
+
+
+
+def test_missing_topics_fail_closed_on_api(monkeypatch, tmp_path):
+    monkeypatch.setattr(server.quiz, 'TOPICS_FILE', str(tmp_path / 'missing.json'))
+    response = client.get('/api/config')
+    assert response.status_code == 503
+    assert 'topics' in response.json()['detail'].lower()
+
+
+def test_week_topics_changed_during_preparation(monkeypatch):
+    code = client.post('/api/register', json={'name': 'Topic Change Student', 'access_code': 'class-test'}).json()['code']
+    student_headers = {'X-Student-Code': code}
+    teacher_headers = {'X-Teacher-Password': 'teacher-test'}
+    session = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
+    entered, release = threading.Event(), threading.Event()
+    current = [{'label': 'W', 'start': '2026-01-01', 'subjects': {'Mathematics': ['Number bases']}}]
+    monkeypatch.setattr(server.quiz, 'load_weeks', lambda: current)
+    def build(store, week, subjects, count, on_progress=None):
+        entered.set()
+        assert release.wait(5)
+        return [{'subject': 'Mathematics', 'topic': 'Number bases', 'question': 'Q', 'options': ['A','B','C','D'], 'answer': 0, 'explanation': 'A'}] * count
+    monkeypatch.setattr(server.quiz, 'build_quiz', build)
+    job = client.post('/api/quiz', json={'week': 'W', 'subjects': ['Mathematics'], 'count': 5, 'session_code': session}, headers=student_headers).json()['job_id']
+    try:
+        assert entered.wait(3)
+        current[0] = {'label': 'W', 'start': '2026-01-01', 'subjects': {'Mathematics': ['Sets']}}
+        assert client.get('/api/quiz/jobs/' + job, headers=student_headers).status_code == 409
+    finally:
+        release.set()
+
+
+def test_student_quiz_automatically_tops_up_after_separate_ai_review(monkeypatch):
+    from types import SimpleNamespace
+    teacher_headers = {'X-Teacher-Password': 'teacher-test'}
+    student_code = client.post('/api/register', json={'name': 'AI Review Student', 'access_code': 'class-test'}).json()['code']
+    headers = {'X-Student-Code': student_code}
+    session = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
+    week = client.get('/api/config').json()['weeks'][0]
+    subject = next(s for s, topics in week['subjects'].items() if topics)
+    topic = week['subjects'][subject][0]
+    calls, batches = [], [0]
+    def create(**kwargs):
+        calls.append(kwargs['model'])
+        if kwargs['model'] == server.quiz.MODEL:
+            batches[0] += 1
+            payload = {'questions': [{'question': f'Batch {batches[0]} item {i}', 'topic': topic,
+                                      'options': ['A','B','C','D'], 'correct_index': 0, 'explanation': 'A is correct.'} for i in range(3)]}
+        else:
+            assert kwargs['model'] == server.quiz.TOPIC_REVIEW_MODEL != server.quiz.MODEL
+            candidates = __import__('json').loads(kwargs['messages'][1]['content'])['questions']
+            payload = {'reviews': [{'id': q['id'], 'topic': topic if q['id'] < 2 else '', 'in_scope': q['id'] < 2} for q in candidates]}
+        return SimpleNamespace(usage=SimpleNamespace(total_tokens=100), choices=[SimpleNamespace(message=SimpleNamespace(content=__import__('json').dumps(payload)))])
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(server.quiz, 'Groq', lambda **kwargs: fake_client)
+    monkeypatch.setattr(server.quiz, 'BATCH_SIZE', 3)
+    monkeypatch.setattr(server.quiz, 'MAX_PREPARATION_BATCHES', 3)
+    monkeypatch.setattr(server, 'store', server.quiz.Store())
+    job = client.post('/api/quiz', json={'week':week['label'],'subjects':[subject],'count':5,'session_code':session}, headers=headers).json()['job_id']
+    for _ in range(200):
+        result = client.get('/api/quiz/jobs/' + job, headers=headers).json()
+        if result['status'] != 'preparing':
+            break
+        time.sleep(.01)
+    assert result['status'] == 'ready' and result['progress']['prepared'] == 5
+    assert len(result['quiz']['questions']) == 5
+    assert batches[0] == 3 and len(calls) == 6
+    assert all(not q['question'].endswith('item 2') for q in result['quiz']['questions'])
+
+
+def test_same_writer_and_reviewer_models_block_quiz(monkeypatch):
+    teacher_headers = {'X-Teacher-Password': 'teacher-test'}
+    code = client.post('/api/register', json={'name': 'Review Config Student', 'access_code': 'class-test'}).json()['code']
+    session = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
+    week = client.get('/api/config').json()['weeks'][0]
+    subject = next(s for s, topics in week['subjects'].items() if topics)
+    monkeypatch.setattr(server.quiz, 'TOPIC_REVIEW_MODEL', server.quiz.MODEL)
+    response = client.post('/api/quiz', json={'week':week['label'],'subjects':[subject],'count':5,'session_code':session}, headers={'X-Student-Code':code})
+    assert response.status_code == 503 and 'different models' in response.json()['detail']
