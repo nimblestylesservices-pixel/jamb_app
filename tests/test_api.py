@@ -136,7 +136,7 @@ def test_engine_reports_cached_and_batch_progress(monkeypatch):
     store = server.quiz.Store()
     week = {'label': 'W', 'subjects': {'Maths': ['Number bases']}}
     def extend(store, key, week, subject, topics):
-        store.pools[key].extend({'subject': subject, 'question': str(i), 'topic': topics[0], '_topic_guard': 'weekly-review-v2'} for i in range(5))
+        store.pools[key].extend({'subject': subject, 'question': str(i), 'topic': topics[0], '_topic_guard': 'weekly-prompt-v3'} for i in range(5))
     monkeypatch.setattr(server.quiz, 'extend_pool', extend)
     updates = []
     questions = server.quiz.build_quiz(store, week, ['Maths'], 5, on_progress=lambda subject, n: updates.append((subject, n)))
@@ -201,26 +201,20 @@ def test_week_topics_changed_during_preparation(monkeypatch):
         release.set()
 
 
-def test_student_quiz_automatically_tops_up_after_separate_ai_review(monkeypatch):
+def test_student_quiz_automatically_tops_up_without_a_second_model(monkeypatch):
     from types import SimpleNamespace
     teacher_headers = {'X-Teacher-Password': 'teacher-test'}
-    student_code = client.post('/api/register', json={'name': 'AI Review Student', 'access_code': 'class-test'}).json()['code']
+    student_code = client.post('/api/register', json={'name': 'Prompt Student', 'access_code': 'class-test'}).json()['code']
     headers = {'X-Student-Code': student_code}
     session = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
     week = client.get('/api/config').json()['weeks'][0]
     subject = next(s for s, topics in week['subjects'].items() if topics)
     topic = week['subjects'][subject][0]
-    calls, batches = [], [0]
+    calls = []
     def create(**kwargs):
         calls.append(kwargs['model'])
-        if kwargs['model'] == server.quiz.MODEL:
-            batches[0] += 1
-            payload = {'questions': [{'question': f'Batch {batches[0]} item {i}', 'topic': topic,
-                                      'options': ['A','B','C','D'], 'correct_index': 0, 'explanation': 'A is correct.'} for i in range(3)]}
-        else:
-            assert kwargs['model'] == server.quiz.TOPIC_REVIEW_MODEL != server.quiz.MODEL
-            candidates = __import__('json').loads(kwargs['messages'][1]['content'])['questions']
-            payload = {'reviews': [{'id': q['id'], 'topic': topic if q['id'] < 2 else '', 'in_scope': q['id'] < 2} for q in candidates]}
+        payload = {'questions': [{'question': f'Batch {len(calls)} item {i}', 'topic': topic if i < 2 else 'Wrong topic',
+                                  'options':['A','B','C','D'], 'correct_index':0, 'explanation':'A is correct.'} for i in range(3)]}
         return SimpleNamespace(usage=SimpleNamespace(total_tokens=100), choices=[SimpleNamespace(message=SimpleNamespace(content=__import__('json').dumps(payload)))])
     fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(server.quiz, 'Groq', lambda **kwargs: fake_client)
@@ -235,16 +229,26 @@ def test_student_quiz_automatically_tops_up_after_separate_ai_review(monkeypatch
         time.sleep(.01)
     assert result['status'] == 'ready' and result['progress']['prepared'] == 5
     assert len(result['quiz']['questions']) == 5
-    assert batches[0] == 3 and len(calls) == 6
+    assert calls == [server.quiz.MODEL] * 3
     assert all(not q['question'].endswith('item 2') for q in result['quiz']['questions'])
 
 
-def test_same_writer_and_reviewer_models_block_quiz(monkeypatch):
+def test_preparation_error_explains_the_shortfall(monkeypatch):
     teacher_headers = {'X-Teacher-Password': 'teacher-test'}
-    code = client.post('/api/register', json={'name': 'Review Config Student', 'access_code': 'class-test'}).json()['code']
+    code = client.post('/api/register', json={'name':'Shortfall Student','access_code':'class-test'}).json()['code']
     session = client.post('/api/teacher/session/open', headers=teacher_headers).json()['code']
     week = client.get('/api/config').json()['weeks'][0]
     subject = next(s for s, topics in week['subjects'].items() if topics)
-    monkeypatch.setattr(server.quiz, 'TOPIC_REVIEW_MODEL', server.quiz.MODEL)
-    response = client.post('/api/quiz', json={'week':week['label'],'subjects':[subject],'count':5,'session_code':session}, headers={'X-Student-Code':code})
-    assert response.status_code == 503 and 'different models' in response.json()['detail']
+    def fail(*args, **kwargs):
+        raise server.quiz.QuestionPreparationError('Only 2 of 5 questions could be prepared. No quiz was started.')
+    monkeypatch.setattr(server.quiz, 'build_quiz', fail)
+    headers = {'X-Student-Code':code}
+    job = client.post('/api/quiz', json={'week':week['label'],'subjects':[subject],'count':5,'session_code':session}, headers=headers).json()['job_id']
+    for _ in range(100):
+        result = client.get('/api/quiz/jobs/' + job, headers=headers).json()
+        if result['status'] != 'preparing':
+            break
+        time.sleep(.01)
+    assert result['status'] == 'failed'
+    assert 'Only 2 of 5' in result['message']
+    assert 'quiz' not in result

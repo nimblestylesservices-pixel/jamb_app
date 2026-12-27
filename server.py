@@ -170,7 +170,6 @@ def start(data: Start, x_student_code: str | None = Header(default=None)):
     job_id = str(uuid.uuid4())
     with job_lock:
         session_code = require_session(data.session_code)
-        quiz.ensure_review_model()
         # Discard old completed jobs; running work is never discarded.
         now = time.time()
         for key in [key for key, job in quiz_jobs.items() if job['status'] != 'preparing' and now - job['updated'] > 3600]:
@@ -221,11 +220,16 @@ def prepare_quiz(job_id, student_id, week, subjects, count):
             with engine.begin() as conn:
                 conn.execute(quiz_sessions.insert().values(id=uid, student_id=student_id, week_label=week['label'], questions=json.dumps(questions)))
             quiz_jobs[job_id].update(status='ready', quiz=result, updated=time.time())
+    except quiz.QuestionPreparationError as exc:
+        with job_lock:
+            job = quiz_jobs.get(job_id)
+            if job and job['status'] == 'preparing':
+                job.update(status='failed', message=str(exc), updated=time.time())
     except Exception:
         with job_lock:
             job = quiz_jobs.get(job_id)
             if job and job['status'] == 'preparing':
-                job.update(status='failed', message='Could not prepare enough questions that passed the weekly-topic checks, or the question service is unavailable. No quiz was started. Please try again or ask your teacher.', updated=time.time())
+                job.update(status='failed', message='Could not prepare the quiz. Please check the question service and try again, or ask your teacher.', updated=time.time())
 
 
 @app.get('/api/quiz/jobs/{job_id}')
