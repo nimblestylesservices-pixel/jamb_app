@@ -182,3 +182,36 @@ test('legacy quiz progress migrates once and old tabs cannot restore a signed-ou
     assert.ok(w.document.querySelector('#code'));
   }finally{w.close()}
 });
+
+test('practice has no code gate, while test requires one',async()=>{
+  let starts=[];
+  const current={...config,weeks:[{label:'Week 3',subjects:{Physics:['Measurements']}}],current_week:'Week 3'};
+  const w=create({student:{name:'Student',code:'ABC234'}},async(url,opts={})=>{
+    if(url==='/api/config')return json(current);
+    if(url==='/api/quiz'){starts.push(JSON.parse(opts.body));return json({job_id:'job'})}
+    if(url==='/api/quiz/jobs/job')return json({status:'preparing',progress:{prepared:0,total:5,subjects:[]}});
+    throw Error(url);
+  });
+  try{
+    await wait(()=>w.document.querySelector('#quiz-mode'));
+    w.document.querySelector('.subject input').click();
+    w.document.querySelector('#quiz-mode').value='test';w.document.querySelector('#quiz-mode').dispatchEvent(new w.Event('change'));
+    w.document.querySelector('#start').click();
+    assert.match(w.document.querySelector('#error').textContent,/session code/);assert.equal(starts.length,0);
+    w.document.querySelector('#quiz-mode').value='practice';w.document.querySelector('#quiz-mode').dispatchEvent(new w.Event('change'));
+    w.document.querySelector('#start').click();await wait(()=>starts.length===1);
+    assert.equal(starts[0].mode,'practice');assert.equal(starts[0].session_code,'');
+  }finally{w.close()}
+});
+
+test('expired offline quiz is removed locally and student sees the warning',async()=>{
+  const q=quiz();q.expires_at=new Date(Date.now()-1000).toISOString();
+  const w=create({student:{name:'Student',code:'ABC234'},quiz:q},async url=>{
+    if(url==='/api/config')return json(config);throw Error(url);
+  },false);
+  try{
+    await wait(()=>w.document.querySelector('#quiz-mode'));
+    assert.equal(JSON.parse(w.localStorage.getItem(key)).quiz,undefined);
+    assert.match(w.document.body.textContent,/quiz has expired/);
+  }finally{w.close()}
+});

@@ -1,84 +1,61 @@
 # UTME Practice
 
-A lightweight HTML/CSS/JavaScript student and teacher application with a FastAPI backend. There is no Streamlit dependency. The student and teacher interfaces are available from the same URL; choose **Teacher** on the sign-in screen.
+A FastAPI and HTML/CSS/JavaScript student and teacher application; no Streamlit. **Public registration is closed.** Existing students and scores are retained in the same database. Students sign in with their existing personal code; the teacher can reset a code in the dashboard.
 
-## Test locally
+## Local setup
 
-You need Python 3.10 or newer, internet access for installation and Groq, and a Groq API key.
+Python 3.10+ is required (with timezone data), plus a Groq API key and internet access for generating questions.
 
 ```sh
 python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-```
-
-Copy `.env.example` to `.env`, and set `GROQ_API_KEY` and `FACILITATOR_PASSWORD`. Optionally set `ACCESS_CODE` to restrict new registrations. The local database defaults to `jamb_quiz.db` in the working directory. Do not commit `.env` or your database.
-
-```sh
+# Copy .env.example to .env; set GROQ_API_KEY and FACILITATOR_PASSWORD
 uvicorn server:app --host 0.0.0.0 --port 8000
 ```
 
-Open http://localhost:8000. Students register for a personal code or sign in with one; teachers select **Teacher** and enter `FACILITATOR_PASSWORD`. The teacher dashboard provides class and weekly scores, student subject/attempt details, CSV exports, code reset, student deletion and clear-data actions. Clearing scores also deletes unfinished quizzes. Save exports before destructive actions.
+Open http://localhost:8000. The default local database is `jamb_quiz.db`; use a copy of your existing database if you need the existing students locally. Do not commit `.env`, databases, or credentials. A fresh database has no students and the public app does not create them.
 
-## Deploying to an existing Render service
+## Deploy to Render with Neon/Postgres
 
-1. Back up the database. The existing `students` and `attempts` tables are reused; deployment creates a `quiz_sessions` table as well. Existing student codes and scores are retained when using the same persistent `DATABASE_URL`.
-2. In the existing Render web service settings, change the **Build Command** to `pip install -r requirements.txt` and the **Start Command** to:
+Back up the database first. Set `DATABASE_URL` to the **existing persistent Postgres database**, `GROQ_API_KEY`, and a strong `FACILITATOR_PASSWORD`. Deployment creates additional weekly tables without deleting existing students or scores. Database user needs permission to create tables. Legacy quiz sessions have no recorded expiry, so they are deleted on first startup; old unsent quizzes cannot be submitted. Saved official scores are retained. Build command: `pip install -r requirements.txt`. Start command:
 
-   ```sh
-   uvicorn server:app --host 0.0.0.0 --port $PORT
-   ```
+```sh
+uvicorn server:app --host 0.0.0.0 --port $PORT
+```
 
-   An existing Streamlit start command must be replaced. `render.yaml` is also included for a new Blueprint deployment; it does not automatically overwrite the settings of an independently configured existing service.
-3. Set `GROQ_API_KEY`, `FACILITATOR_PASSWORD`, and, if needed, `ACCESS_CODE` in Render's Environment settings. If values were previously stored in Streamlit secrets, copy them into Render environment variables. Set `DATABASE_URL` to a persistent PostgreSQL database. Without it, local SQLite is used; its file may disappear when Render restarts, redeploys or replaces the instance, losing students, scores and unfinished quizzes.
-4. Deploy the branch after merging/committing it as appropriate. The health check path is `/api/health`. Use one application worker: shared question pools, generation jobs and token limits are process-local. Run from the repository root.
+Use **one worker and one instance**: background scheduling, generation jobs, token-budget accounting and locks are process-local; multiple instances may conflict. `/api/health` is the health check. If Render was running Streamlit, change its existing service commands; the included `render.yaml` does not overwrite an existing service automatically. Without `DATABASE_URL`, SQLite is used and its file may disappear on Render restart/deployment.
 
-Render's free instances may spin down after inactivity and take time to start again; no application change can guarantee an always-on free instance. An always-on paid service avoids that cold start. Keep the web service, PostgreSQL and users as geographically close as your hosting options allow. Database connections use pre-ping and recycling to help recover from idle disconnects.
+## Weekly banks and teacher controls
 
-## Teacher-controlled sessions
+On first deployment the current class cycle is **Week 3**, irrespective of the calendar dates in `topics.json`. Each Monday in Africa/Lagos it advances one configured week. Teachers can select a different week on the dashboard; subsequent weeks advance from that override. If the schedule runs out, the teacher must choose a week. The dashboard allows a deliberate reset of the current week; applying a different week or resetting **deletes its questions and unfinished quizzes and closes the test session**. Students' saved scores and accounts are not deleted.
 
-Sessions are closed by default. On the welcome screen select **Teacher** and sign in with `FACILITATOR_PASSWORD`. If you are already signed in as a student, use **Teacher sign in** on the setup screen to switch accounts. The session controls are at the top of the teacher dashboard, above every reports tab. Select **Open session & generate code**, then give the displayed session code to your students. Each student also needs their own personal sign-in code. After signing in, they enter the session code on the quiz setup page; no new quiz can be prepared without the current code. The optional `ACCESS_CODE` is separate and is used only when registering a student.
+The application automatically queues 100 questions for each subject with topics, reserving 20 for tests and the rest for practice. The teacher can instead manually queue a subject for 50–100 questions and choose a test reserve (at least 10, leaving at least 10 for practice). To use non-default sizes before automatic jobs begin, set `WEEKLY_AUTO_GENERATE=0`, restart, and use the dashboard. Generation runs one subject at a time and can take considerable time or consume significant Groq quota. The dashboard shows queued/generating/ready/failed and question counts. A partial failure retains drafts; click Retry to resume with the original settings. `WEEKLY_BATCH_LIMIT` (default 20, max 40) limits each run; token/rate limits, Groq errors, network problems or duplicate output can require retries. A subject becomes available only when its complete target has been generated. No live Groq availability or correctness is guaranteed.
 
-The session remains open until a teacher explicitly closes it, including if the teacher signs out or the server restarts (provided the database persists). Generate a new code to invalidate the previous one. Closing or replacing the code prevents new starts, including preparations not yet begun. A quiz already delivered to a student can continue offline and submit its score after the session closes; this preserves work during network disruptions. Session codes are shared access controls, not individual student credentials or a substitute for a secure exam system.
+Question text is deduplicated across subjects for a week, then randomly partitioned into separate persisted test and practice pools; only the appropriate pool is selected by each mode. Test questions are never deliberately drawn for practice. Practice can be repeated, needs no session code, and its results are not added to the official test score history. Test mode requires the teacher to open a session and share its code. Teachers can open it on **any day**; it remains open through restarts until closed, replaced, or the week changes. A delivered test can still submit after the session closes, but not after weekly expiry. Students also need their personal sign-in code. Session codes are shared access controls, not a tamper-resistant examination system.
 
-While questions are prepared, the progress bar shows the number ready out of the total requested, with per-subject counts and the current subject. For example, four subjects with ten questions each show 40 / 40 when ready. Counts update when cached questions or a generated batch become available, so the bar may pause or jump rather than moving continuously. The student starts the timer with **Begin quiz** after preparation finishes.
+The background scheduler only runs while the web process is awake. A sleeping Render free instance **cannot generate or physically delete at an exact time**. On wake/startup and periodic checks it catches up, expires stale records and queues the new week. APIs also enforce expiry at access even if maintenance is delayed. If a restart interrupts generation, drafts remain but the teacher must retry the interrupted subject. Consider an always-on single instance if preparation needs to begin promptly; monitor Groq quota and dashboard status. No external cron is configured.
 
-## Submitting early or signing out during a quiz
+## Expiry, offline work, and scores
 
-Every question has **Submit quiz early** and **Submit & sign out** buttons. To use either, review the warning and type `SUBMIT`; cancel to keep answering. The final question's Submit button also asks for confirmation. Unanswered questions count in the total and are recorded as unanswered. The countdown continues during confirmation, and ordinary next-question and timeout behaviour is unchanged.
+Weekly content and attempts expire at **Monday 00:00 Africa/Lagos**, immediately after Sunday 11:59 p.m. Expired weekly questions, delivered quiz sessions and unfinished/unsent attempts are deleted on maintenance/access; expired submissions are rejected even if cleanup was delayed. The updated browser removes expired quiz/answer data and question reviews when it runs; a completely closed or offline device cannot be remotely wiped. A device with the old app may retain local data until it updates or reconnects. Submissions after expiry are lost, including unsent offline work. Existing saved official test scores and accounts remain. A teacher week change invalidates the current attempt immediately; an offline device learns this only on reconnection.
 
-Submitting and signing out requires the server to acknowledge the answers first. If the connection is lost, the finished attempt stays on the device and retries; the student remains signed in until the server saves it. Keep browser data intact until submission completes. They can later sign back in to view their scores.
+Once a quiz is delivered it can be answered offline, and saved answers retry on reconnect **only until expiry**. Keep device time accurate; the browser uses its local clock for the offline cutoff and question timer, while the server enforces the authoritative deadline. Keep the page/browser data until submission succeeds. Public results should not be treated as a secure exam: codes are simple credentials, and student devices can be modified.
 
-## Weekly-topic safeguards
+Students may submit early or submit and sign out from any question by typing `SUBMIT`; unanswered questions count toward the total. Sign-out after submission waits for the server acknowledgement, but the attempt is lost if it expires first. Use **Switch account** to change users; discarding unsent work requires `DISCARD`. Four subjects with ten questions each show 40/40 when preparation is complete.
 
-`topics.json` is the source of truth. A subject with no topics is unavailable; if the file is missing or invalid, the application will not fall back to the full syllabus. The generator receives a strict prompt to ask only about the selected week's listed topics. The application rejects questions whose topic label doesn't match an assigned topic, as well as malformed and duplicate questions. It requests additional batches until it has the requested number or reaches the retry/token budget. It does not use a second AI reviewer.
+## Topic safeguards
 
-**A topic label and prompt cannot prove that a question actually belongs to the topic or that its answer is correct.** The model may still make mistakes; use teacher review for consequential decisions. If topics change during preparation, students must start preparation again. Existing quizzes already delivered are not retroactively changed.
-
-`MAX_PREPARATION_BATCHES` (default 6; clamped to 1–12) limits generation attempts per subject. If there are still too few questions, no quiz starts with a smaller set. Daily token limits, rate limits, a missing key or network problems can also prevent preparation; the app reports these separately where possible. An existing `TOPIC_REVIEW_MODEL` environment variable is no longer used.
-
-## Switching accounts on a shared phone
-
-Use **Switch account** in the header from any student screen; there is no need to clear the browser cache. Confirm sign-out, then enter the next student's personal code. When a quiz or unsent result is still on the device, switching requires typing `DISCARD`, because those local answers may otherwise be lost. To keep them, cancel and submit or retry first. Other updated tabs on the same browser adopt the new account and cannot restore the previous login. Existing saved progress is migrated from the older storage format on first load; very old, still-open app versions should be refreshed when convenient.
-
-## Connections and quiz behaviour
-
-Registration, sign-in, preparing questions, teacher functions, score history and results submission require a server connection. Questions are generated by Groq in background jobs; the browser checks progress periodically instead of keeping a long request open. If preparation is interrupted, the page retries; a server restart discards the in-memory job and the student must start preparation again. Pools are also in memory and are rebuilt after restart. Once a pool has enough questions it is reused without waiting for an optional top-up. The first preparation for a subject can still take several minutes due to Groq limits and network speed.
-
-Once a quiz starts, questions, answers and the question deadline are saved in the browser. The countdown runs locally, without page refreshes or per-second server requests. If connectivity is lost, the student can keep answering; finished answers stay on the device and retry automatically when possible, or manually via **Retry sending**. Keep the page/browser data until the result appears. After the first successful online load, a service worker caches the application shell for an offline reload. The browser's network indicator does not guarantee the server is reachable. Private browsing, clearing site data, switching devices, storage restrictions, a reset by the teacher or loss of the server database can prevent recovery. Do not share a browser between students during an unfinished quiz.
-
-The deadline uses the device clock and continues while a question is open or the page is closed; reopening after it expires advances to the next question. This is practice software, not a tamper-resistant examination system. Student codes act as simple credentials; keep them private and use HTTPS. Set a strong teacher password and restrict access to it.
-
-`topics.json` defines weekly topics. `TIME_PER_QUESTION` (default 60), `GROQ_MODEL`, `MAX_PREPARATION_BATCHES`, `BATCH_SIZE`, `MAX_POOL`, `TPM_BUDGET`, `DAILY_TOKEN_BUDGET`, `PREWARM_SUBJECTS` (comma-separated names for the current week), and `WEEK_SCORE_MODE` (`best`, `latest` or `first`) can be configured as environment variables. Prewarming costs Groq tokens and runs again after a restart. Groq keys and databases are not included in the local test ZIP.
+`topics.json` is the only syllabus source. Subjects without topics are unavailable. The generator receives a strict prompt confined to that week's topics, and the app rejects malformed questions and labels outside those topics; no second AI review is used. **A prompt and matching label cannot guarantee actual topic relevance or answer correctness.** Model mistakes remain possible; review questions independently before relying on scores for consequential decisions. Changing topics during generation invalidates it; reset the affected week after changing `topics.json` to discard already generated content and quizzes.
 
 ## Tests
 
 ```sh
 pip install pytest httpx
 python -m pytest -q
-
-# Frontend interaction tests (requires Node.js)
 npm ci
 npm test
 ```
+
+Generation tests mock Groq; they do not verify live Groq, Neon, or Render. The local test ZIP excludes keys and databases.

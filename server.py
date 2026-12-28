@@ -16,6 +16,8 @@ from sqlalchemy.exc import IntegrityError
 
 import db
 import quiz_engine as quiz
+import weekly
+from typing import Literal
 
 engine = db.make_engine()
 # Quiz and its answer key stay on the server, including across restarts with Postgres.
@@ -40,14 +42,26 @@ quiz_executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix="quiz-prep"
 quiz_jobs = {}
 job_lock = threading.Lock()
 
-if quiz.PREWARM_SUBJECTS:
-    threading.Thread(target=quiz.prewarm, args=(store, quiz.current_week(quiz.load_weeks())), daemon=True).start()
+pools = weekly.WeeklyPools(engine, quiz_sessions, class_session, store)
 
 app = FastAPI(title="JAMB Practice Quiz")
+
+@app.exception_handler(weekly.WeeklyError)
+async def weekly_error(request, exc):
+    return JSONResponse(status_code=409, content={'detail': str(exc)})
 
 @app.exception_handler(quiz.TopicsConfigurationError)
 async def topics_error(request, exc):
     return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+@app.on_event('startup')
+def start_weekly_scheduler():
+    pools.remove_legacy_sessions()
+    pools.recover_and_start()
+
+@app.on_event('shutdown')
+def stop_weekly_scheduler():
+    pools.shutdown()
 
 app.mount('/static', StaticFiles(directory='static'), name='static')
 
@@ -69,6 +83,7 @@ class Start(BaseModel):
     subjects: list[str]
     count: int = Field(ge=5, le=10)
     session_code: str = Field(default='', max_length=32)
+    mode: Literal['practice', 'test'] = 'test'
 class Submit(BaseModel):
     answers: list[int | None]
 
@@ -101,6 +116,10 @@ def require_session(code: str):
 @app.get('/api/teacher/session')
 def session_status(x_teacher_password: str | None = Header(default=None)):
     teacher(x_teacher_password)
+    try:
+        pools.current()
+    except weekly.WeeklyError as exc:
+        return {'open': False, 'code': None, 'message': str(exc)}
     code = active_session_code()
     return {'open': bool(code), 'code': code}
 
@@ -109,6 +128,7 @@ def session_status(x_teacher_password: str | None = Header(default=None)):
 def open_session(x_teacher_password: str | None = Header(default=None)):
     teacher(x_teacher_password)
     with job_lock:
+        pools.current()
         old = active_session_code()
         code = db.new_code()
         while code == old:
@@ -133,10 +153,12 @@ def health():
 
 @app.get('/api/config')
 def config():
+    cycle = pools.current()
     weeks = quiz.load_weeks()
-    return {'weeks': weeks, 'current_week': quiz.current_week(weeks)['label'],
+    return {'weeks': weeks, 'current_week': cycle['week_label'],
+            'cycle_start': cycle['start'], 'cycle_expires_at': cycle['expires_at'].isoformat() + 'Z',
             'seconds': quiz.TIME_PER_QUESTION, 'max_subjects': quiz.MAX_SUBJECTS,
-            'access_code_required': bool(os.getenv('ACCESS_CODE', ''))}
+            'registration_open': False}
 
 @app.post('/api/login')
 def login(data: Login):
@@ -145,31 +167,23 @@ def login(data: Login):
 
 @app.post('/api/register')
 def register(data: Registration):
-    expected = os.getenv('ACCESS_CODE', '')
-    if expected and not hmac.compare_digest(data.access_code.encode(), expected.encode()):
-        raise HTTPException(403, 'Wrong class access code.')
-    try:
-        s = db.register_student(engine, data.name)
-    except db.NameTaken:
-        raise HTTPException(409, 'That name is already registered. Use your code or ask your teacher.')
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    return {'name': s['name'], 'code': s['code']}
+    raise HTTPException(403, 'New registration is closed. Only existing students can sign in.')
 
 @app.post('/api/quiz')
 def start(data: Start, x_student_code: str | None = Header(default=None)):
     s = student(x_student_code)
-    week = next((w for w in quiz.load_weeks() if w['label'] == data.week), None)
-    if not week or not data.subjects or len(data.subjects) > quiz.MAX_SUBJECTS or len(set(data.subjects)) != len(data.subjects) or any(subject not in week['subjects'] or week['subjects'][subject] is None for subject in data.subjects):
-        raise HTTPException(400, 'Please select a valid week and up to four subjects.')
-    missing_topics = [subject for subject in data.subjects if not week['subjects'].get(subject)]
-    if missing_topics:
-        raise HTTPException(400, 'No weekly topics are configured for: ' + ', '.join(missing_topics) + '. Ask your teacher to update topics.json.')
-    if not quiz.get_api_key():
-        raise HTTPException(503, 'GROQ_API_KEY is not set on the server.')
+    cycle = pools.current()
+    week = pools.syllabus(cycle)
+    if data.week != cycle['week_label']:
+        raise HTTPException(409, 'Only the current class week is available. Refresh the page.')
+    if not data.subjects or len(data.subjects) > quiz.MAX_SUBJECTS or len(set(data.subjects)) != len(data.subjects) or any(not week['subjects'].get(subject) for subject in data.subjects):
+        raise HTTPException(400, 'Please select up to four subjects with topics for this week.')
     job_id = str(uuid.uuid4())
     with job_lock:
-        session_code = require_session(data.session_code)
+        session_code = require_session(data.session_code) if data.mode == 'test' else None
+        # Fail before creating a job if a partition isn't ready or is too small.
+        for subject in data.subjects:
+            pools.select_questions(cycle, subject, data.mode, data.count)
         # Discard old completed jobs; running work is never discarded.
         now = time.time()
         for key in [key for key, job in quiz_jobs.items() if job['status'] != 'preparing' and now - job['updated'] > 3600]:
@@ -178,7 +192,7 @@ def start(data: Start, x_student_code: str | None = Header(default=None)):
             raise HTTPException(503, 'Too many quizzes are being prepared. Please try again shortly.')
         quiz_jobs[job_id] = {'student_id': s['id'], 'session_code': session_code, 'status': 'preparing', 'updated': now,
                              'subjects_topics': {subject: list(week['subjects'][subject]) for subject in data.subjects},
-                             'week_label': week['label'],
+                             'week_label': week['label'], 'cycle_start': cycle['start'], 'cycle_revision': cycle['revision'], 'mode': data.mode,
                              'progress': {'total': len(data.subjects) * data.count, 'prepared': 0, 'current_subject': None,
                                           'subjects': [{'subject': subject, 'prepared': 0, 'total': data.count} for subject in data.subjects]}}
     quiz_executor.submit(prepare_quiz, job_id, s['id'], week, data.subjects, data.count)
@@ -186,50 +200,57 @@ def start(data: Start, x_student_code: str | None = Header(default=None)):
 
 
 def job_topics_current(job):
-    week = next((w for w in quiz.load_weeks() if w['label'] == job['week_label']), None)
-    return bool(week) and all(week['subjects'].get(subject) == topics and bool(topics)
+    cycle = pools.current()
+    if cycle['start'] != job['cycle_start'] or cycle['revision'] != job['cycle_revision']:
+        return False
+    week = pools.syllabus(cycle)
+    return week['label'] == job['week_label'] and all(week['subjects'].get(subject) == topics and bool(topics)
                               for subject, topics in job['subjects_topics'].items())
 
 
 def prepare_quiz(job_id, student_id, week, subjects, count):
     try:
-        def report(subject, prepared):
+        with job_lock:
+            job = quiz_jobs[job_id]
+            if not job_topics_current(job):
+                raise weekly.WeeklyError('The class week changed. Please start again.')
+            cycle = pools.current()
+            mode = job['mode']
+        questions = []
+        for subject in subjects:
+            questions.extend(pools.select_questions(cycle, subject, mode, count))
             with job_lock:
                 job = quiz_jobs[job_id]
                 if job['status'] != 'preparing':
                     return
                 progress = job['progress']
                 progress['current_subject'] = subject
-                item = next(item for item in progress['subjects'] if item['subject'] == subject)
-                item['prepared'] = prepared
+                entry = next(item for item in progress['subjects'] if item['subject'] == subject)
+                entry['prepared'] = count
                 progress['prepared'] = sum(item['prepared'] for item in progress['subjects'])
                 job['updated'] = time.time()
-        questions = quiz.build_quiz(store, week, subjects, count, on_progress=report)
         uid = str(uuid.uuid4())
-        result = {'id': uid, 'week': week['label'], 'seconds': quiz.TIME_PER_QUESTION,
+        result = {'id': uid, 'week': week['label'], 'mode': mode, 'seconds': quiz.TIME_PER_QUESTION,
+                  'expires_at': cycle['expires_at'].isoformat() + 'Z',
                   'questions': [{k: v for k, v in q.items() if k not in ('answer', 'explanation')} for q in questions]}
-        with job_lock:
-            if quiz_jobs[job_id]['status'] != 'preparing':
+        with job_lock, pools.lock:
+            job = quiz_jobs[job_id]
+            if job['status'] != 'preparing':
                 return
-            if not job_topics_current(quiz_jobs[job_id]):
-                quiz_jobs[job_id].update(status='failed', message='The weekly topics changed while preparing. Please start again.', updated=time.time())
-                return
-            if active_session_code() != quiz_jobs[job_id]['session_code']:
-                quiz_jobs[job_id].update(status='failed', message='The session has closed. Please ask your teacher for a new code.', updated=time.time())
-                return
+            if not job_topics_current(job):
+                raise weekly.WeeklyError('The class week changed. Please start again.')
+            if mode == 'test' and active_session_code() != job['session_code']:
+                raise weekly.WeeklyError('The test session has closed. Ask your teacher for a new code.')
             with engine.begin() as conn:
                 conn.execute(quiz_sessions.insert().values(id=uid, student_id=student_id, week_label=week['label'], questions=json.dumps(questions)))
-            quiz_jobs[job_id].update(status='ready', quiz=result, updated=time.time())
-    except quiz.QuestionPreparationError as exc:
+                conn.execute(weekly.links.insert().values(quiz_id=uid, cycle_start=cycle['start'], revision=cycle['revision'], mode=mode, expires_at=cycle['expires_at']))
+            job.update(status='ready', quiz=result, updated=time.time())
+    except Exception as exc:
         with job_lock:
             job = quiz_jobs.get(job_id)
             if job and job['status'] == 'preparing':
-                job.update(status='failed', message=str(exc), updated=time.time())
-    except Exception:
-        with job_lock:
-            job = quiz_jobs.get(job_id)
-            if job and job['status'] == 'preparing':
-                job.update(status='failed', message='Could not prepare the quiz. Please check the question service and try again, or ask your teacher.', updated=time.time())
+                message = str(exc) if isinstance(exc, weekly.WeeklyError) else 'Could not prepare the quiz. Please ask your teacher.'
+                job.update(status='failed', message=message, updated=time.time())
 
 
 @app.get('/api/quiz/jobs/{job_id}')
@@ -239,38 +260,44 @@ def quiz_job(job_id: str, x_student_code: str | None = Header(default=None)):
         job = quiz_jobs.get(job_id)
         if not job or job['student_id'] != s['id']:
             raise HTTPException(404, 'Preparation expired or the server restarted. Please start again.')
-        require_session(job['session_code'])
+        if job['mode'] == 'test':
+            require_session(job['session_code'])
         if not job_topics_current(job):
             raise HTTPException(409, 'The weekly topics changed while preparing. Please start again.')
         # Copy nested progress while locked; the worker may update it concurrently.
-        return json.loads(json.dumps({key: value for key, value in job.items() if key not in ('student_id', 'updated', 'session_code', 'subjects_topics', 'week_label')}))
+        return json.loads(json.dumps({key: value for key, value in job.items() if key not in ('student_id', 'updated', 'session_code', 'subjects_topics', 'week_label', 'cycle_start', 'cycle_revision')}))
 
 @app.post('/api/quiz/{quiz_id}/submit')
 def submit(quiz_id: str, data: Submit, x_student_code: str | None = Header(default=None)):
     s = student(x_student_code)
-    with engine.begin() as conn:
-        row = conn.execute(select(quiz_sessions).where(quiz_sessions.c.id == quiz_id, quiz_sessions.c.student_id == s['id']).with_for_update()).mappings().first()
-        if not row:
-            raise HTTPException(404, 'Quiz not found for this student.')
-        if row['result']:
-            return json.loads(row['result'])
-        questions = json.loads(row['questions'])
-        if len(data.answers) != len(questions) or any(a is not None and (type(a) is not int or a not in range(4)) for a in data.answers):
-            raise HTTPException(400, 'Invalid answers.')
-        per = {}
-        review = []
-        for q, answer in zip(questions, data.answers):
-            correct, total = per.get(q['subject'], (0, 0))
-            per[q['subject']] = (correct + int(answer == q['answer']), total + 1)
-            review.append({**q, 'selected': answer})
-        result = {'week': row['week_label'], 'subjects': per, 'review': review}
-        # Atomic claim prevents duplicate score rows on retry, including SQLite.
-        claimed = conn.execute(update(quiz_sessions).where(quiz_sessions.c.id == quiz_id, quiz_sessions.c.result.is_(None)).values(result=json.dumps(result)))
-        if not claimed.rowcount:
-            return json.loads(conn.execute(select(quiz_sessions.c.result).where(quiz_sessions.c.id == quiz_id)).scalar_one())
-        now = db._now()
-        conn.execute(db.attempts.insert(), [{'attempt_uid': quiz_id, 'student_id': s['id'], 'week_label': row['week_label'], 'subject': subject, 'correct': c, 'total': t, 'taken_at': now} for subject, (c, t) in per.items()])
-        return result
+    with pools.lock:
+        cycle = pools.current()  # Purges expired questions and attempts first.
+        with engine.begin() as conn:
+            link = conn.execute(select(weekly.links).where(weekly.links.c.quiz_id == quiz_id)).mappings().first()
+            if not link or link['cycle_start'] != cycle['start'] or link['revision'] != cycle['revision'] or link['expires_at'] <= weekly.utc_naive():
+                raise HTTPException(410, 'This quiz expired or the teacher changed the week. Its answers can no longer be submitted.')
+            row = conn.execute(select(quiz_sessions).where(quiz_sessions.c.id == quiz_id, quiz_sessions.c.student_id == s['id']).with_for_update()).mappings().first()
+            if not row:
+                raise HTTPException(404, 'Quiz not found for this student.')
+            if row['result']:
+                return json.loads(row['result'])
+            questions = json.loads(row['questions'])
+            if len(data.answers) != len(questions) or any(a is not None and (type(a) is not int or a not in range(4)) for a in data.answers):
+                raise HTTPException(400, 'Invalid answers.')
+            per, review = {}, []
+            for q, answer in zip(questions, data.answers):
+                correct, total = per.get(q['subject'], (0, 0))
+                per[q['subject']] = (correct + int(answer == q['answer']), total + 1)
+                review.append({**q, 'selected': answer})
+            result = {'week': row['week_label'], 'mode': link['mode'], 'expires_at': link['expires_at'].isoformat() + 'Z', 'subjects': per, 'review': review}
+            if weekly.utc_naive() >= link['expires_at']:
+                raise HTTPException(410, 'This quiz has expired and cannot be submitted.')
+            claimed = conn.execute(update(quiz_sessions).where(quiz_sessions.c.id == quiz_id, quiz_sessions.c.result.is_(None)).values(result=json.dumps(result)))
+            if not claimed.rowcount:
+                return json.loads(conn.execute(select(quiz_sessions.c.result).where(quiz_sessions.c.id == quiz_id)).scalar_one())
+            if link['mode'] == 'test':
+                conn.execute(db.attempts.insert(), [{'attempt_uid': quiz_id, 'student_id': s['id'], 'week_label': row['week_label'], 'subject': subject, 'correct': c, 'total': t, 'taken_at': db._now()} for subject, (c, t) in per.items()])
+            return result
 
 @app.get('/api/scores')
 def scores(x_student_code: str | None = Header(default=None)):
@@ -279,6 +306,36 @@ def scores(x_student_code: str | None = Header(default=None)):
     if df.empty:
         return []
     return db.attempt_log(df).fillna('').to_dict(orient='records')
+
+class WeeklySelect(BaseModel):
+    week: str
+    reset: bool = False
+
+class WeeklyGenerate(BaseModel):
+    subject: str
+    target: int = Field(default=100, ge=50, le=100)
+    reserved: int = Field(default=20, ge=10, le=90)
+
+@app.get('/api/teacher/weekly')
+def teacher_weekly(x_teacher_password: str | None = Header(default=None)):
+    teacher(x_teacher_password)
+    try:
+        result = pools.status()
+    except weekly.WeeklyError as exc:
+        result = {'week': None, 'subjects': [], 'error': str(exc), 'automatic': weekly.AUTO_GENERATE}
+    result['weeks'] = [w['label'] for w in quiz.load_weeks()]
+    return result
+
+@app.post('/api/teacher/weekly/week')
+def teacher_choose_week(data: WeeklySelect, x_teacher_password: str | None = Header(default=None)):
+    teacher(x_teacher_password)
+    pools.select_week(data.week, reset=data.reset)
+    return pools.status()
+
+@app.post('/api/teacher/weekly/generate')
+def teacher_generate_weekly(data: WeeklyGenerate, x_teacher_password: str | None = Header(default=None)):
+    teacher(x_teacher_password)
+    return pools.request_generation(data.subject, data.target, data.reserved)
 
 @app.get('/api/teacher')
 def teacher_dashboard(x_teacher_password: str | None = Header(default=None)):
