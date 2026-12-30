@@ -5,3 +5,7 @@
 .switch-account{font-size:12px;white-space:nowrap;padding:8px 12px}.switch-account[hidden]{display:none}@media(max-width:500px){.top-right{gap:8px}.connection{font-size:10px}.switch-account{font-size:11px;padding:8px}}
 
 .weekly-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.weekly-subject{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #dfe9dc;padding:12px 0}.weekly-subject p{margin:4px 0}.weekly-subject button{white-space:nowrap}@media(max-width:500px){.weekly-grid{grid-template-columns:1fr}}
+
+.quiz-navigation{margin-top:18px;padding:20px}.quiz-navigation h2{font-size:1.1rem;margin:0}.question-group{margin-top:14px}.question-group h3{font-size:.9rem;margin:0 0 8px}.question-numbers{display:flex;flex-wrap:wrap;gap:7px}.question-number{min-width:40px;min-height:40px;border:1px solid #b9cdc5;border-radius:8px;background:#fff;color:#153f37;cursor:pointer;font-weight:700}.question-number.answered{background:#d8eddf;border-color:#6daa83}.question-number.current{outline:3px solid #d99335;outline-offset:1px}.question-number:focus-visible{outline:3px solid #153f37;outline-offset:2px}.quiz-bottom{flex-wrap:wrap}
+
+.subject-jumps{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}.subject-jump.active{background:#153f37;color:#fff}.subject-jump{padding:8px 12px}
