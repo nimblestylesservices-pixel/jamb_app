@@ -1,6 +1,6 @@
 """Persistent, separate weekly practice and test question pools.
 
-Times in the database are naive UTC; weeks end at midnight Monday in Lagos.
+Times in the database are naive UTC; normal weeks start Sunday in Lagos.
 """
 import hashlib
 import json
@@ -28,6 +28,12 @@ settings = Table('weekly_settings', db.metadata,
     Column('id', Integer, primary_key=True),
     Column('anchor_start', String(10), nullable=False),
     Column('anchor_week', String(60), nullable=False))
+schedule = Table('weekly_schedule_v2', db.metadata,
+    Column('id', Integer, primary_key=True),
+    Column('start', String(10), nullable=False),
+    Column('week_label', String(60), nullable=False),
+    Column('cutoff', DateTime, nullable=False),
+    Column('practice_only', Integer, nullable=False, default=0))
 cycles = Table('weekly_cycles', db.metadata,
     Column('start', String(10), primary_key=True),
     Column('week_label', String(60), nullable=False),
@@ -70,9 +76,14 @@ def now_utc():
 
 def cycle_window(now=None):
     local = (now or now_utc()).astimezone(LAGOS)
-    monday = local.date() - timedelta(days=local.weekday())
-    next_monday = datetime.combine(monday + timedelta(days=7), datetime.min.time(), tzinfo=LAGOS)
-    return monday.isoformat(), next_monday.astimezone(timezone.utc).replace(tzinfo=None)
+    sunday = local.date() - timedelta(days=(local.weekday() + 1) % 7)
+    next_sunday = datetime.combine(sunday + timedelta(days=7), datetime.min.time(), tzinfo=LAGOS)
+    return sunday.isoformat(), next_sunday.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def next_sunday_after(naive_utc):
+    aware = naive_utc.replace(tzinfo=timezone.utc)
+    return cycle_window(aware)[1]
 
 
 def utc_naive(now=None):
@@ -114,31 +125,57 @@ class WeeklyPools:
         conn.execute(delete(cycles).where(cycles.c.expires_at <= now))
 
     def current(self, now=None):
-        start, expires = cycle_window(now)
+        now = now or now_utc()
+        instant = utc_naive(now)
         with self.lock:
-            # Commit deletion independently, even if no next week is configured.
             with self.engine.begin() as conn:
-                self._purge(conn, utc_naive(now))
-            return self._current_after_purge(start, expires)
-
-    def _current_after_purge(self, start, expires):
-        with self.engine.begin() as conn:
-            setting = conn.execute(select(settings).where(settings.c.id == 1)).mappings().first()
-            if setting is None:
-                labels = [w['label'] for w in self._weeks()]
-                initial = os.getenv('WEEKLY_START_WEEK', 'Week 3')
-                if initial not in labels:
-                    raise WeeklyError('WEEKLY_START_WEEK is not in topics.json.')
-                conn.execute(insert(settings).values(id=1, anchor_start=start, anchor_week=initial))
-                setting = {'anchor_start': start, 'anchor_week': initial}
-            row = conn.execute(select(cycles).where(cycles.c.start == start)).mappings().first()
-            if row is None:
-                week = self._mapped_week(setting, start)
-                row = {'start': start, 'week_label': week['label'], 'revision': uuid.uuid4().hex, 'expires_at': expires}
-                conn.execute(insert(cycles).values(**row))
-                # A new week must have a new teacher session code.
-                conn.execute(update(self.class_session).where(self.class_session.c.id == 1).values(code=None))
-            return dict(row)
+                self._purge(conn, instant)
+            with self.engine.begin() as conn:
+                row = conn.execute(select(schedule).where(schedule.c.id == 1)).mappings().first()
+                if row is None:
+                    # One-time migration: old cycle deadlines conflict with the new schedule.
+                    # Saved attempts and student accounts are deliberately untouched.
+                    conn.execute(delete(self.quiz_sessions).where(self.quiz_sessions.c.id.in_(select(links.c.quiz_id))))
+                    conn.execute(delete(links))
+                    conn.execute(delete(questions))
+                    conn.execute(delete(batches))
+                    conn.execute(delete(cycles))
+                    transition = datetime(2027, 1, 2, 23)  # Jan 3, 00:00 Lagos, UTC-naive
+                    if instant < transition:
+                        values = dict(start=now.astimezone(LAGOS).date().isoformat(), week_label='Week 2', cutoff=transition, practice_only=1)
+                    else:
+                        start, cutoff = cycle_window(now)
+                        weeks = [w['label'] for w in self._weeks()]
+                        from datetime import date
+                        index = weeks.index('Week 3') + (date.fromisoformat(start) - date(2027, 1, 3)).days // 7
+                        if index >= len(weeks):
+                            raise WeeklyError('There is no configured week. Ask your teacher to select a week.')
+                        values = dict(start=start, week_label=weeks[index], cutoff=cutoff, practice_only=0)
+                    conn.execute(insert(schedule).values(id=1, **values))
+                    conn.execute(update(self.class_session).where(self.class_session.c.id == 1).values(code=None))
+                    row = values
+                else:
+                    row = dict(row)
+                if instant >= row['cutoff']:
+                    weeks = [w['label'] for w in self._weeks()]
+                    first = row['cutoff']
+                    next_cutoff = next_sunday_after(first)
+                    steps = 1
+                    while instant >= next_cutoff:
+                        first = next_cutoff
+                        next_cutoff = next_sunday_after(first)
+                        steps += 1
+                    index = weeks.index(row['week_label']) + steps if row['week_label'] in weeks else len(weeks)
+                    if index >= len(weeks):
+                        raise WeeklyError('There is no next configured week. Ask your teacher to select a week.')
+                    row = dict(start=first.replace(tzinfo=timezone.utc).astimezone(LAGOS).date().isoformat(), week_label=weeks[index], cutoff=next_cutoff, practice_only=0)
+                    conn.execute(update(schedule).where(schedule.c.id == 1).values(**row))
+                    conn.execute(update(self.class_session).where(self.class_session.c.id == 1).values(code=None))
+                cycle = conn.execute(select(cycles).where(cycles.c.start == row['start'])).mappings().first()
+                if cycle is None:
+                    cycle = dict(start=row['start'], week_label=row['week_label'], revision=uuid.uuid4().hex, expires_at=row['cutoff'])
+                    conn.execute(insert(cycles).values(**cycle))
+                return {**dict(cycle), 'practice_only': bool(row['practice_only'])}
 
     def syllabus(self, cycle):
         week = next((w for w in self._weeks() if w['label'] == cycle['week_label']), None)
@@ -146,37 +183,33 @@ class WeeklyPools:
             raise WeeklyError('This week is not in topics.json. Ask your teacher to select another week.')
         return week
 
-    def select_week(self, label, reset=False):
-        with self.lock:
-            if label not in [w['label'] for w in self._weeks()]:
-                raise WeeklyError('Choose a week from topics.json.')
-            try:
-                cycle = self.current()
-            except WeeklyError:
-                start, expires = cycle_window()
-                with self.engine.begin() as conn:
-                    revision = uuid.uuid4().hex
-                    row = conn.execute(select(settings).where(settings.c.id == 1)).first()
-                    if row:
-                        conn.execute(update(settings).where(settings.c.id == 1).values(anchor_start=start, anchor_week=label))
-                    else:
-                        conn.execute(insert(settings).values(id=1, anchor_start=start, anchor_week=label))
-                    conn.execute(insert(cycles).values(start=start, week_label=label, revision=revision, expires_at=expires))
-                    conn.execute(update(self.class_session).where(self.class_session.c.id == 1).values(code=None))
-                return {'start': start, 'week_label': label, 'revision': revision, 'expires_at': expires}
-            if cycle['week_label'] == label and not reset:
-                return cycle
-            with self.engine.begin() as conn:
-                old_ids = select(links.c.quiz_id).where(links.c.cycle_start == cycle['start'])
-                conn.execute(delete(self.quiz_sessions).where(self.quiz_sessions.c.id.in_(old_ids)))
-                conn.execute(delete(links).where(links.c.cycle_start == cycle['start']))
-                conn.execute(delete(questions).where(questions.c.cycle_start == cycle['start']))
-                conn.execute(delete(batches).where(batches.c.cycle_start == cycle['start']))
-                revision = uuid.uuid4().hex
-                conn.execute(update(cycles).where(cycles.c.start == cycle['start']).values(week_label=label, revision=revision))
-                conn.execute(update(settings).where(settings.c.id == 1).values(anchor_start=cycle['start'], anchor_week=label))
-                conn.execute(update(self.class_session).where(self.class_session.c.id == 1).values(code=None))
-            return {**cycle, 'week_label': label, 'revision': revision}
+    def select_week(self, label, reset=False, cutoff=None, practice_only=False):
+        if label not in [w['label'] for w in self._weeks()]:
+            raise WeeklyError('Choose a week from topics.json.')
+        now = now_utc()
+        if cutoff is None:
+            cutoff = cycle_window(now)[1]
+        if cutoff.tzinfo is not None:
+            cutoff = cutoff.astimezone(timezone.utc).replace(tzinfo=None)
+        if cutoff <= utc_naive(now):
+            raise WeeklyError('Choose a future reset time.')
+        with self.lock, self.engine.begin() as conn:
+            # The teacher explicitly confirms this destructive action in the UI.
+            conn.execute(delete(self.quiz_sessions).where(self.quiz_sessions.c.id.in_(select(links.c.quiz_id))))
+            conn.execute(delete(links))
+            conn.execute(delete(questions))
+            conn.execute(delete(batches))
+            conn.execute(delete(cycles))
+            start = now.astimezone(LAGOS).date().isoformat()
+            row = dict(start=start, week_label=label, cutoff=cutoff, practice_only=int(practice_only))
+            if conn.execute(select(schedule.c.id).where(schedule.c.id == 1)).first():
+                conn.execute(update(schedule).where(schedule.c.id == 1).values(**row))
+            else:
+                conn.execute(insert(schedule).values(id=1, **row))
+            revision = uuid.uuid4().hex
+            conn.execute(insert(cycles).values(start=start, week_label=label, revision=revision, expires_at=cutoff))
+            conn.execute(update(self.class_session).where(self.class_session.c.id == 1).values(code=None))
+            return {'start': start, 'week_label': label, 'revision': revision, 'expires_at': cutoff, 'practice_only': practice_only}
 
     def status(self):
         cycle = self.current()
@@ -192,16 +225,18 @@ class WeeklyPools:
             row = by_subject.get(subject)
             numbers = {scope: sum(1 for s, kind in counts if s == subject and kind == scope) for scope in ('draft', 'practice', 'test')}
             output.append({'subject': subject, 'topics': topics, 'status': row['status'] if row else 'not_started',
-                           'target': row['target'] if row else DEFAULT_TARGET, 'reserved': row['reserved'] if row else DEFAULT_TEST,
+                           'target': row['target'] if row else DEFAULT_TARGET, 'reserved': row['reserved'] if row else (0 if cycle['practice_only'] else DEFAULT_TEST),
                            'message': row['message'] if row else None, **numbers})
-        return {'week': cycle['week_label'], 'cycle_start': cycle['start'], 'expires_at': cycle['expires_at'].isoformat() + 'Z', 'subjects': output, 'automatic': AUTO_GENERATE}
+        return {'week': cycle['week_label'], 'cycle_start': cycle['start'], 'expires_at': cycle['expires_at'].isoformat() + 'Z', 'subjects': output, 'automatic': AUTO_GENERATE, 'practice_only': cycle['practice_only']}
 
     def request_generation(self, subject, target=DEFAULT_TARGET, reserved=DEFAULT_TEST):
-        if not 50 <= target <= 100 or not 10 <= reserved <= target - 10:
-            raise WeeklyError('Choose 50–100 questions and reserve at least 10, leaving at least 10 for practice.')
+        if not 50 <= target <= 100 or not (reserved == 0 or 10 <= reserved <= target - 10):
+            raise WeeklyError('Choose 50–100 questions; reserve zero or at least 10 for tests, leaving at least 10 for practice.')
         with self.lock:
             cycle = self.current()
             week = self.syllabus(cycle)
+            if cycle['practice_only']:
+                reserved = 0
             if not week['subjects'].get(subject):
                 raise WeeklyError('This subject has no topics for the current week.')
             with self.engine.begin() as conn:
@@ -227,8 +262,7 @@ class WeeklyPools:
             self.executor.submit(self._generate, dict(cycle), subject, key)
 
     def _valid(self, conn, cycle, subject):
-        current_start, _ = cycle_window()
-        if current_start != cycle['start']:
+        if utc_naive() >= cycle['expires_at']:
             return False
         row = conn.execute(select(cycles).where(cycles.c.start == cycle['start'], cycles.c.revision == cycle['revision'])).mappings().first()
         batch = conn.execute(select(batches).where(batches.c.cycle_start == cycle['start'], batches.c.subject == subject, batches.c.revision == cycle['revision'])).mappings().first()
@@ -299,6 +333,8 @@ class WeeklyPools:
 
     def select_questions(self, cycle, subject, mode, count):
         week = self.syllabus(cycle)
+        if mode == 'test' and cycle['practice_only']:
+            raise WeeklyError('This week is practice only; tests are not available.')
         if mode not in ('practice', 'test') or not week['subjects'].get(subject):
             raise WeeklyError('Invalid quiz mode or subject.')
         with self.lock, self.engine.connect() as conn:

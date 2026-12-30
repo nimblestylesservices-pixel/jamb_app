@@ -18,6 +18,7 @@ import db
 import quiz_engine as quiz
 import weekly
 from typing import Literal
+from datetime import datetime, timezone
 
 engine = db.make_engine()
 # Quiz and its answer key stay on the server, including across restarts with Postgres.
@@ -128,7 +129,9 @@ def session_status(x_teacher_password: str | None = Header(default=None)):
 def open_session(x_teacher_password: str | None = Header(default=None)):
     teacher(x_teacher_password)
     with job_lock:
-        pools.current()
+        cycle = pools.current()
+        if cycle['practice_only']:
+            raise HTTPException(409, 'This week is practice only. Tests will be available in the next test week.')
         old = active_session_code()
         code = db.new_code()
         while code == old:
@@ -158,7 +161,7 @@ def config():
     return {'weeks': weeks, 'current_week': cycle['week_label'],
             'cycle_start': cycle['start'], 'cycle_expires_at': cycle['expires_at'].isoformat() + 'Z',
             'seconds': quiz.TIME_PER_QUESTION, 'max_subjects': quiz.MAX_SUBJECTS,
-            'registration_open': False}
+            'registration_open': False, 'practice_only': cycle['practice_only']}
 
 @app.post('/api/login')
 def login(data: Login):
@@ -174,6 +177,8 @@ def start(data: Start, x_student_code: str | None = Header(default=None)):
     s = student(x_student_code)
     cycle = pools.current()
     week = pools.syllabus(cycle)
+    if data.mode == 'test' and cycle['practice_only']:
+        raise HTTPException(403, 'This week is practice only; tests are not available.')
     if data.week != cycle['week_label']:
         raise HTTPException(409, 'Only the current class week is available. Refresh the page.')
     if not data.subjects or len(data.subjects) > quiz.MAX_SUBJECTS or len(set(data.subjects)) != len(data.subjects) or any(not week['subjects'].get(subject) for subject in data.subjects):
@@ -310,11 +315,13 @@ def scores(x_student_code: str | None = Header(default=None)):
 class WeeklySelect(BaseModel):
     week: str
     reset: bool = False
+    cutoff: datetime | None = None
+    practice_only: bool = False
 
 class WeeklyGenerate(BaseModel):
     subject: str
     target: int = Field(default=100, ge=50, le=100)
-    reserved: int = Field(default=20, ge=10, le=90)
+    reserved: int = Field(default=20, ge=0, le=90)
 
 @app.get('/api/teacher/weekly')
 def teacher_weekly(x_teacher_password: str | None = Header(default=None)):
@@ -329,7 +336,9 @@ def teacher_weekly(x_teacher_password: str | None = Header(default=None)):
 @app.post('/api/teacher/weekly/week')
 def teacher_choose_week(data: WeeklySelect, x_teacher_password: str | None = Header(default=None)):
     teacher(x_teacher_password)
-    pools.select_week(data.week, reset=data.reset)
+    if data.cutoff is not None and data.cutoff.tzinfo is None:
+        raise HTTPException(400, 'Include a timezone offset in the reset time.')
+    pools.select_week(data.week, reset=data.reset, cutoff=data.cutoff, practice_only=data.practice_only)
     return pools.status()
 
 @app.post('/api/teacher/weekly/generate')

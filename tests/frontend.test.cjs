@@ -215,3 +215,31 @@ test('expired offline quiz is removed locally and student sees the warning',asyn
     assert.match(w.document.body.textContent,/quiz has expired/);
   }finally{w.close()}
 });
+
+test('teacher can set a week, Nigeria cutoff, and practice-only mode',async()=>{
+  let submitted;
+  const w=create({},async (url,opts={})=>{
+    if(url==='/api/config')return json(config);
+    if(url==='/api/teacher/session')return json({open:false,code:null});
+    if(url==='/api/teacher')return json({students:[],weekly:[]});
+    if(url==='/api/teacher/weekly/week'){submitted=JSON.parse(opts.body);return json({})}
+    if(url==='/api/teacher/weekly')return json({week:'Week 2',weeks:['Week 2','Week 3'],expires_at:'2027-01-02T23:00:00Z',practice_only:true,automatic:false,subjects:[]});
+    throw Error(url);
+  });
+  try{
+    w.document.querySelector('[data-tab="teacher"]').click();
+    w.document.querySelector('#password').value='teacher';
+    w.document.querySelector('#loginform').dispatchEvent(new w.SubmitEvent('submit',{bubbles:true,cancelable:true,submitter:w.document.querySelector('#loginform button')}));
+    await wait(()=>w.document.querySelector('#weekly-cutoff'));
+    assert.equal(w.document.querySelector('#weekly-cutoff').value,'2027-01-03T00:00');
+    assert.equal(w.document.querySelector('#weekly-practice-only').checked,true);
+    w.prompt=()=> 'CHANGE';
+    w.document.querySelector('#weekly-week').value='Week 3';
+    w.document.querySelector('#weekly-cutoff').value='2027-01-10T00:00';
+    w.document.querySelector('#weekly-practice-only').checked=false;
+    w.document.querySelector('#weekly-apply').click();
+    await wait(()=>submitted);
+    assert.equal(submitted.week,'Week 3');assert.equal(submitted.cutoff,'2027-01-10T00:00:00+01:00');assert.equal(submitted.practice_only,false);
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }finally{w.close()}
+});

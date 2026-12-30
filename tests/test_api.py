@@ -57,7 +57,7 @@ def test_registration_closed_and_existing_student_login():
     assert client.post('/api/register', json={'name': 'No New Student', 'access_code': 'anything'}).status_code == 403
     headers = student('Existing Student')
     assert client.post('/api/login', json={'code': headers['X-Student-Code']}).status_code == 200
-    assert client.get('/api/config').json()['current_week'] == 'Week 3'
+    assert client.get('/api/config').json()['current_week'] in ('Week 2', 'Week 3', 'Week 4', 'Week 5', 'Week 6', 'Week 7', 'Week 8', 'Week 9', 'Week 10', 'Week 11', 'Week 12')
     assert client.get('/api/teacher/weekly').status_code == 401
     assert client.post('/api/teacher/session/open').status_code == 401
 
@@ -110,9 +110,9 @@ def test_expiry_purges_old_content_and_rejects_unsent():
     with server.engine.connect() as conn:
         assert not conn.execute(select(weekly.questions).where(weekly.questions.c.cycle_start == cycle['start'])).first()
         assert not conn.execute(select(server.quiz_sessions).where(server.quiz_sessions.c.id == q['id'])).first()
-    start, expiry = weekly.cycle_window(datetime(2026, 12, 20, 22, 59, tzinfo=timezone.utc))
-    assert start == '2026-12-14' and expiry == datetime(2026, 12, 20, 23)
-    assert weekly.cycle_window(datetime(2026, 12, 20, 23, tzinfo=timezone.utc))[0] == '2026-12-21'
+    start, expiry = weekly.cycle_window(datetime(2027, 1, 2, 22, 59, tzinfo=timezone.utc))
+    assert start == '2026-12-27' and expiry == datetime(2027, 1, 2, 23)
+    assert weekly.cycle_window(datetime(2027, 1, 2, 23, tzinfo=timezone.utc))[0] == '2027-01-03'
 
 
 def test_teacher_override_invalidates_quizzes_and_session():
@@ -193,3 +193,46 @@ def test_failed_generation_resumes_without_losing_drafts(monkeypatch):
     assert client.post('/api/teacher/weekly/generate', headers=TEACHER, json=payload).status_code == 200
     row = await_finish()
     assert row['status'] == 'ready' and (row['practice'],row['test']) == (30,20)
+
+
+def test_temporary_week2_practice_and_sunday_transition(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine
+    engine = create_engine('sqlite:///' + str(tmp_path / 'schedule.db'), connect_args={'check_same_thread':False})
+    local = weekly.WeeklyPools(engine, server.quiz_sessions, server.class_session, server.store)
+    with engine.begin() as conn:
+        conn.execute(server.class_session.insert().values(id=1, code='OLD'))
+    clock = {'now': datetime(2026, 12, 30, 12, tzinfo=timezone.utc)}
+    monkeypatch.setattr(weekly, 'now_utc', lambda: clock['now'])
+    first = local.current()
+    assert first['week_label'] == 'Week 2' and first['practice_only'] is True
+    assert first['expires_at'] == datetime(2027, 1, 2, 23)
+    subject = next(s for s, topics in local.syllabus(first)['subjects'].items() if topics)
+    import pytest
+    with pytest.raises(weekly.WeeklyError, match='practice only'):
+        local.select_questions(first, subject, 'test', 5)
+    clock['now'] = datetime(2027, 1, 2, 22, 59, tzinfo=timezone.utc)
+    assert local.current()['week_label'] == 'Week 2'
+    clock['now'] = datetime(2027, 1, 2, 23, tzinfo=timezone.utc)
+    next_cycle = local.current()
+    assert next_cycle['week_label'] == 'Week 3' and not next_cycle['practice_only']
+    assert next_cycle['expires_at'] == datetime(2027, 1, 9, 23)
+    clock['now'] = datetime(2027, 1, 17, 0, tzinfo=timezone.utc)
+    assert local.current()['week_label'] == 'Week 5'
+
+
+def test_teacher_custom_cutoff_and_expired_time_rejected():
+    choose_reset('Week 2')
+    future = (weekly.now_utc() + timedelta(days=2)).isoformat()
+    res = client.post('/api/teacher/weekly/week', headers=TEACHER, json={'week':'Week 2','cutoff':future,'practice_only':True})
+    assert res.status_code == 200 and res.json()['practice_only'] is True
+    assert client.post('/api/teacher/session/open', headers=TEACHER).status_code == 409
+    headers = student('Practice Only')
+    week = server.pools.syllabus(server.pools.current())
+    subject = next(s for s, topics in week['subjects'].items() if topics)
+    response = client.post('/api/quiz', headers=headers, json={'week':'Week 2','subjects':[subject], 'count':5,'mode':'test'})
+    assert response.status_code == 403
+    past = (weekly.now_utc() - timedelta(minutes=1)).isoformat()
+    assert client.post('/api/teacher/weekly/week', headers=TEACHER, json={'week':'Week 3','cutoff':past}).status_code == 409
+    assert client.get('/api/teacher/weekly', headers=TEACHER).json()['week'] == 'Week 2'
+    assert client.post('/api/teacher/weekly/week', headers=TEACHER, json={'week':'Week 3','cutoff':'2028-01-01T00:00:00'}).status_code == 400
+    choose_reset()
