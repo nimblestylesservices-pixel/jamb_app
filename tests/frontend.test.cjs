@@ -243,3 +243,61 @@ test('teacher can set a week, Nigeria cutoff, and practice-only mode',async()=>{
     await new Promise(resolve=>setTimeout(resolve,50));
   }finally{w.close()}
 });
+
+test('students jump across selected subjects, revisit and change answers without resetting the clock',async()=>{
+  const q=quiz();q.questions=[{subject:'English',question:'English 1',options:['A','B','C','D']},{subject:'English',question:'English 2',options:['A','B','C','D']},{subject:'Mathematics',question:'Maths 1',options:['A','B','C','D']},{subject:'Mathematics',question:'Maths 2',options:['A','B','C','D']}];
+  q.answers=Array(4).fill(null);q.quizDeadline=Date.now()+240000;delete q.deadline;
+  const deadline=q.quizDeadline;
+  const w=create({student:{name:'Student',code:'ABC234'},quiz:q},async url=>{if(url==='/api/config')return json(config);throw Error(url)},false);
+  try{
+    assert.match(w.document.querySelector('.question').textContent,/English 1/);
+    w.document.querySelector('[name=answer][value="1"]').click();
+    assert.ok(w.document.querySelector('[data-question-index="0"]').classList.contains('answered'));
+    w.document.querySelector('[data-jump-subject="Mathematics"]').click();
+    assert.match(w.document.querySelector('.question').textContent,/Maths 1/);
+    w.document.querySelector('[name=answer][value="2"]').click();
+    w.document.querySelector('[data-jump-subject="English"]').click();
+    assert.equal(w.document.querySelector('[name=answer]:checked').value,'1');
+    w.document.querySelector('[name=answer][value="3"]').click();
+    let saved=JSON.parse(w.localStorage.getItem(key));
+    assert.deepEqual(saved.quiz.answers,[3,null,2,null]);assert.equal(saved.quiz.quizDeadline,deadline);
+    w.document.querySelector('[data-jump-subject="Mathematics"]').click();
+    w.document.querySelector('[data-question-index="3"]').click();
+    w.document.querySelector('#previous').click();
+    assert.match(w.document.querySelector('.question').textContent,/Maths 1/);
+    assert.equal(JSON.parse(w.localStorage.getItem(key)).quiz.quizDeadline,deadline);
+  }finally{w.close()}
+});
+
+test('overall timeout submits all current answers once and survives reload',async()=>{
+  let calls=0;const q=quiz();q.quizDeadline=Date.now()+300;delete q.deadline;q.answers=[1,null,2,null,null];
+  const fetch=async url=>{if(url==='/api/config')return json(config);if(url.endsWith('/submit')){calls++;return json({week:'Week 1',subjects:{Physics:[0,5]},review:[]})}throw Error(url)};
+  const w=create({student:{name:'Student',code:'ABC234'},quiz:q},fetch,false);
+  let saved;
+  try{
+    w.document.querySelector('#submit-early').click();
+    assert.ok(w.document.querySelector('#submit-dialog'));
+    await wait(()=>JSON.parse(w.localStorage.getItem(key)).quiz.finished);
+    saved=JSON.parse(w.localStorage.getItem(key));
+    assert.equal(saved.quiz.timedOut,true);assert.deepEqual(saved.quiz.answers,[1,null,2,null,null]);assert.equal(calls,0);
+    assert.equal(w.document.querySelector('#submit-dialog'),null);
+  }finally{w.close()}
+  const reloaded=create(saved,fetch,true);
+  try{await wait(()=>reloaded.document.body.textContent.includes('Well done'));assert.equal(calls,1)}finally{reloaded.close()}
+});
+
+test('new four subject quiz starts with one combined timer',async()=>{
+  let questions=Array.from({length:40},(_,i)=>({subject:['English','Maths','Physics','Biology'][Math.floor(i/10)],question:'Question '+i,options:['A','B','C','D']}));
+  const w=create({student:{name:'Student',code:'ABC234'},preparing:'job-1'},async url=>{
+    if(url==='/api/config')return json(config);
+    if(url==='/api/quiz/jobs/job-1')return json({status:'ready',progress:{prepared:40,total:40,subjects:[]},quiz:{id:'combined',week:'Week 1',seconds:60,questions}});
+    throw Error(url);
+  });
+  try{
+    await wait(()=>!w.document.querySelector('#begin-quiz')?.classList.contains('hidden'));
+    const before=Date.now();w.document.querySelector('#begin-quiz').click();
+    await wait(()=>w.document.querySelector('[data-jump-subject="Biology"]'));
+    const saved=JSON.parse(w.localStorage.getItem(key)).quiz;
+    assert.ok(saved.quizDeadline>=before+40*60000);assert.ok(saved.quizDeadline<=Date.now()+40*60000);assert.equal(saved.deadline,undefined);
+  }finally{w.close()}
+});
